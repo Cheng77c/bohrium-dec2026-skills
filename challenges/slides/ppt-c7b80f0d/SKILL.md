@@ -1,37 +1,42 @@
 ---
 name: paper-to-academic-ppt
-description: Convert a research paper PDF into an evidence-anchored, spoken-ready academic PPTX (preserving institutional/conference templates or repairing starting decks) via a fast two-stage atomic pipeline with visual contact-sheet QA and strict 900s budget stop-loss.
+description: Convert a research paper PDF into an evidence-anchored, spoken-ready academic PPTX (preserving institutional/conference templates or repairing starting decks) via a three-stage atomic pipeline (pre / post / review) with per-slide factual verification, contact-sheet visual QA, and 900s budget stop-loss.
 ---
 
-# Paper-to-Academic-PPT — One-Screen Execution Checklist
+# Paper-to-Academic-PPT — Execution Checklist
 
 Use this skill whenever the user asks to turn a research paper PDF into an academic presentation PPTX (new deck, template-preserved deck, or starting-deck audit & repair).
 
-**Hard Rule**: NEVER write ad-hoc extraction or PPTX-building Python scripts unless `scripts/pipeline.py` exits non-zero (in which case follow the fallback printed in its error JSON). NEVER overwrite `presentation.pptx` without running `pipeline.py post` so PPTX, PDF, PNGs, SHA-256 hashes, `render_record.json`, and `result.json` stay 100% synchronized.
+**Hard Rule**: NEVER write ad-hoc extraction or PPTX-building Python scripts unless `scripts/pipeline.py` exits non-zero (in which case follow the fallback printed in its error JSON). NEVER overwrite `presentation.pptx` without running `pipeline.py post` so PPTX, PDF, PNGs, SHA-256 hashes, `render_record.json`, and `result.json` stay 100% synchronized. You can invoke `python3 <skill_dir>/scripts/pipeline.py` from any working directory.
 
-## 5-Step Workflow (Target: Baseline Ready < 400s, Hard Stop <= 600s)
+## Mandatory 5-Step Loop (Use Budget Up to 650s — Do NOT Stop Early!)
 
-1. **Run `pre` stage (probe + extract + `<=6 KB` digest + pre-filled `slide_plan.json` skeleton + checkpoint `result.json`)**:
+1. **Run `pre` stage (probe + extract + `digest.md` with verbatim tables & main sections + ready-to-render `slide_plan.json` + checkpoint `result.json`)**:
    ```bash
    python3 scripts/pipeline.py pre --input-dir /input --work-dir /app/work --output-dir /app/output
    ```
-2. **Read `work/digest.md` (`<= 6 KB`) and fill `work/slide_plan.json`** (only read `work/evidence_index.json` if a specific table/equation detail is missing from `digest.md`):
-   - **Action Titles & Narrative Flow**: Every non-cover slide title must be a declarative takeaway/result (`<= 14` words / `<= 24` CJK chars), NOT a label like `"Method"` or `"Results"`. Lead with **main experimental figures BEFORE summary tables**; when slide budget allows, dedicate the closing slide to **Limitations & Open Problems** instead of cramming them under a figure. Every equation/figure/table cited in a slide's title or claim (e.g., `Eqs. 4–7`, `Fig. 2`) MUST appear on that slide.
-   - **Verbatim Grounding, Exact Units & Clean Math**: Every factual claim, hypothesis list, theorem/conjecture statement, number, and unit must correspond directly to a verbatim quote in `digest.md` (or `evidence_index.json`). Cover the main result tables' key rows/numbers (on-slide or verbatim in speaker notes). Preserve exact paper Unicode symbols & units (`μM`, `μm`, `μs`, `±`, `°C`, `×`); `build_deck.py` auto-converts inline `_`/`^` scripts (e.g., `x_i`, `e^(-E)`, `10^4`, `f_{-1}` as subscript) into native PowerPoint sub/superscript runs with zero raw `_`/`^` left behind.
-   - **Readability (`>= 14pt` Everywhere) & Sub-Panel Cropping**: All body, table, caption, metric-strip, and equation text renders at `>= 14pt` (ONLY `Source:` line is `12pt`); keep captions concise (`<= 110` chars) and tables compact (`<= 5–6` data rows; extra rows auto-move to speaker notes). When a slide focuses on one half of a wide multi-panel figure marked `[subpanels: left|right]` in `digest.md`, set `visual.subpanel: "left"` or `"right"` for larger, sharper `>= 200 PPI` visuals.
-   - **Honest Distinctions**: Flag conceptual/pipeline diagrams with `"is_schematic": true` and `"[Schematic]"` caption prefix; distinguish prior-work baselines from this paper's results; NEVER fabricate data from scanned pages (`scanned_pages` in `digest.md`).
-   - **Concise Spoken Density**: 1 crisp `claim` + 2–4 bullets (`<= 18` words each; 2 bullets on wide-figure or table slides). Keep non-duplicative `notes` (`transition`, `emphasis`, `qa_backup`; overlap `<= 0.55`).
-   - **Starting-Deck Repair**: Keep pre-filled `operation: "update"` + `source_slide_index` + detected `remove_draft_shapes` for draft slides; eliminate ALL `TBD`/`TODO`/`DRAFT`/`[Placeholder` strings and any figure/table reference absent from `evidence_index.json`.
-   - **Equations & Requirements**: Put key equations in `equations[]` (`latex` + `unicode_fallback` + `label`) and map all `task_requirements` in `deck_meta.requirement_mappings`.
-3. **Run `post` stage (atomic build → 100-DPI render + `contact_sheet.png` → strict check → `result.json`)**:
+2. **Read `work/digest.md` completely and refine `work/slide_plan.json`** (consult `work/evidence_index.json` only if a specific equation/table/page detail is missing from `digest.md`):
+   - **Preserve Verified Visuals & Exact Tables**: KEEP valid pre-bound `visual.image_path` and verified `visual.table_data` (do NOT replace `image_path` with an invented `fig_id` or move tables to a top-level `table` key). Copy table headers, **exact original row labels**, and numeric cells verbatim from `work/digest.md` — **NEVER strip scientific exponents (`×10⁻⁴`, `×10⁻⁶`)**, **NEVER scramble rows/columns**, and **NEVER invent merged rows or unlabelled derived values without an explicit formula**. If a table is marked `[PARSE UNCERTAIN]`, verify every cell against its verbatim excerpt or `evidence_index.json` before quoting.
+   - **Cover ALL Main Sections & Experimental Blocks**: Check Section 4 (`Main Sections & Experimental Blocks`) in `work/digest.md` and ensure EVERY core experimental/result section is represented by at least one dedicated slide or explicit evidence-anchored bullet.
+   - **Exact Figure / Theorem / Page Binding**: Check each figure's `caption` and `In-text mention` in `work/digest.md` before binding it to a slide — NEVER attach a figure from one experiment to another experiment's text, NEVER misattribute a Theorem/Proposition letter, and remove any stale appendix locator from `evidence[]` when changing a slide's visual.
+   - **Action Titles, Diverse Layouts & Narrative Flow**: Every non-cover slide title must be a crisp 1-line declarative takeaway (`<= 12` words / `<= 22` CJK chars), NOT a section label (`"Method"`, `"Results"`). Vary layouts by content type (figure-led + 2–3 bullets, **at least one native editable main-result table**, two-column comparison, method + equations card, closing limitations/takeaway). Lead with **empirical figures BEFORE summary tables**. Every Eq./Fig./Table cited in a title or claim MUST appear on that slide.
+   - **Verbatim Units, Clean Math & `>= 14pt` Everywhere**: Cover `>= 80%` of main-table key numbers **visibly on slides**. Preserve exact Unicode units (`μM`, `μm`, `μs`, `±`, `°C`, `×`); `build_deck.py` auto-converts inline `_`/`^` scripts into native sub/superscripts and renders Greek/math equations with a Greek-complete fallback font. ALL non-master readable text enforces `>= 14pt` while preserving template theme fonts. Keep captions concise (`<= 110` chars) and tables compact (`<= 6` cols, `<= 6` rows). Use `visual.subpanel: "left"` or `"right"` when focusing on one half of a `[subpanels: left|right]` wide figure.
+   - **Honest Distinctions, Complete Cover & Spoken Notes**: Cover slide includes title, authors/affiliations, venue/date, and 1-sentence core claim. Flag conceptual diagrams with `"is_schematic": true` + `"[Schematic]"` prefix; distinguish prior-work baselines from this paper's results; NEVER fabricate data from `scanned_pages`. Keep `>= 2` bullets per standard/figure slide (`<= 18` words each) and non-duplicative `notes` (`transition`, `emphasis`, `qa_backup`; `>= 180` chars; lexical overlap `<= 0.55`).
+   - **Starting-Deck Repair**: Keep pre-filled `operation: "update"` + `source_slide_index` + `remove_draft_shapes`; eliminate ALL `TBD`/`TODO`/`DRAFT`/`[Placeholder` strings and invalid figure/table refs. Map all `task_requirements` in `deck_meta.requirement_mappings`.
+3. **Run `post --strict` (atomic build → 100-DPI render + `contact_sheet.png` → strict validation → `result.json`)**:
    ```bash
-   python3 scripts/pipeline.py post --work-dir /app/work --output-dir /app/output
+   python3 scripts/pipeline.py post --work-dir /app/work --output-dir /app/output --strict
    ```
-4. **One-Shot Visual QA & Budget Stop-Loss**:
-   - Watch `[BUDGET elapsed=Xs/900s]` in stderr/stdout.
-   - **If `elapsed >= 600s`**: **SKIP polish and go straight to Step 5** — `pipeline.py post` has already saved synchronized, valid deliverables and `result.json`.
-   - **If `elapsed < 600s`**: Inspect **`output/previews/contact_sheet.png` in 1 single image call** (do NOT open individual `slide_01..09.png` unless one slide is unreadable) and check `post` JSON (`errors`, `warnings`). If any defect exists (overflow, overlap, draft leak, ASCII unit degradation, missing quote), fix `work/slide_plan.json` **at most ONCE** and re-run `python3 scripts/pipeline.py post`.
-5. **Finish & Report**: Confirm `output/result.json` has `status: "completed"` (or honest `"partial"` with `limits`), `null_contract_fields: []`, and `hard_error_count == 0`, then report concise paths and verification metrics.
+4. **MANDATORY Self-Review & Fix Loop (Up to 2 Rounds While `elapsed < 650s`)**:
+   - Watch `[BUDGET elapsed=Xs/900s]`. **If `elapsed >= 650s`**: STOP polishing immediately and go to Step 5 (valid synchronized deliverables are already saved).
+   - **If `elapsed < 650s`**: Run the automated per-slide factual & layout reviewer:
+     ```bash
+     python3 scripts/pipeline.py review --work-dir /app/work --output-dir /app/output
+     ```
+   - Read **`work/review_todo.md`** completely AND inspect **`output/previews/contact_sheet.png`** (1 image call).
+   - **Do NOT stop early at 100–250s while `work/review_todo.md` still has open `[RED]`, `[UNCOVERED SECTION]`, `[MISMATCH]`, `[TABLE CELL MISMATCH]`, `[SPARSE BOTTOM HALF]`, or `[WARN]` items!** Edit `work/slide_plan.json` to fix EVERY open item (checking exact numbers, scientific exponents, figure/theorem bindings, row labels, missing experiment sections, blank bottom halves, truncated captions, and notes), then re-run `python3 scripts/pipeline.py post --strict`.
+   - Repeat `review` → fix → `post --strict` for a **2nd round** if any `[RED]` or `[UNCOVERED SECTION]` item remains and `elapsed < 650s`.
+5. **Finish & Report**: Confirm `pipeline.py post` reports `null_contract_fields: []` and `hard_error_count == 0`, and `output/result.json` has `status: "completed"` (or honest `"partial"` with `limits`) and `validation_summary.hard_error_count == 0`, then report concise paths and verification metrics.
 
 ## On-Demand Reference (Read Only If Needed)
 

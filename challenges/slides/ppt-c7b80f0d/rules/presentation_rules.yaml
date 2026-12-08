@@ -56,19 +56,22 @@ figure_layout_geometry:
 budget_stop_loss:
   total_budget_seconds: 900
   baseline_deliverable_deadline_seconds: 600
-  polish_stop_seconds: 780
+  polish_stop_seconds: 650
   max_polish_rounds: 2
 
 typography_and_layout:
   min_title_font_pt: 20
   min_claim_font_pt: 14
   min_body_font_pt: 14
-  min_table_font_pt: 11
-  min_caption_font_pt: 10
+  min_table_font_pt: 14
+  min_caption_font_pt: 14
+  min_source_font_pt: 14
+  min_text_vertical_gap_pt: 4.0
   overflow_resolution_order:
     - condense_bullets_into_phrases
-    - move_secondary_details_to_speaker_notes
+    - expand_layout_or_switch_arrangement
     - split_slide_if_within_max_slides
+    - move_secondary_details_to_speaker_notes
     - reduce_font_only_above_min_threshold
   never_overwrite_template_elements:
     - slide_master_background

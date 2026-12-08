@@ -66,8 +66,10 @@ def _infer_contract_field_value(
     if any(k in fl for k in ["render_record", "provenance", "render_audit", "font_and_render", "font_audit"]) or "render_record.json" in desc:
         return artifacts.get("render_record_json")
 
-    # 4. PNG previews — handles slide_previews, png_previews, slide_pngs, preview_images
+    # 4. PNG previews — handles slide_previews, png_previews, slide_pngs, preview_images (honors directory spec ending with '/')
     if any(k in fl for k in ["png", "preview_images", "slide_images", "rendered_images", "previews"]):
+        if isinstance(field_spec, str) and field_spec.strip().endswith("/"):
+            return render_rec.get("png_dir") or (str(Path(artifacts["png_paths"][0]).parent) if artifacts.get("png_paths") else None)
         return artifacts.get("png_paths", [])
 
     # 5. Exported PDF — handles pdf_export, rendered_pdf, pdf_path, export_pdf, preview_pdf
@@ -220,29 +222,58 @@ def assemble_result(
 
     # Auto-propagate pre-stage detected anomalies (scanned pages, missing host fonts, dense vector fallbacks)
     seen_unc_desc = {u.get("description", "").strip().lower() for u in uncertainty}
+    seen_unc_cats = {u.get("category", "").strip().lower() for u in uncertainty}
+    # Treat scanned_page_detected and scanned_pages as the same semantic category so scanned pages never duplicate
+    has_scanned_unc = any("scanned" in c for c in seen_unc_cats)
+    reported_missing_fonts: set = set()
+    for u in uncertainty:
+        d_low = (u.get("description") or "").lower()
+        if "not installed" in d_low or "font" in (u.get("category") or "").lower():
+            for fm_m in re.findall(r"'([^']{2,40})'", u.get("description") or ""):
+                reported_missing_fonts.add(fm_m.lower())
 
-    def _add_unc(cat: str, desc: str, mit: str, sid: Optional[str] = None) -> None:
+    def _add_unc(cat: str, desc: str, mit: str, sid: Optional[str] = None, dedup_by_cat: bool = False) -> None:
         key = desc.strip().lower()
+        if dedup_by_cat and cat.strip().lower() in seen_unc_cats:
+            return
         if key and key not in seen_unc_desc:
             seen_unc_desc.add(key)
+            seen_unc_cats.add(cat.strip().lower())
             uncertainty.append({"category": cat, "slide_id": sid, "description": desc, "mitigation": mit})
 
     scanned_pgs = ev_index.get("scanned_pages") or []
-    if scanned_pgs:
+    if scanned_pgs and not has_scanned_unc:
         _add_unc(
-            "scanned_page_extraction_limit",
+            "scanned_pages",
             f"Scanned/image-only page(s) {scanned_pgs} detected (<80 extractable text chars); formulas/tables/figure axes on those pages cannot be reliably text-extracted.",
             "No values were fabricated from scanned pages; deck relies strictly on verified native-text cross-references and flags this limit honestly.",
+            dedup_by_cat=True,
         )
+
+    # Disclose missing template theme fonts & LibreOffice host substitutions honestly (deduplicated by font name!)
+    fm = build_rep.get("font_mapping") or {}
+    for mtf in fm.get("missing_theme_fonts") or []:
+        if mtf.lower() not in reported_missing_fonts:
+            reported_missing_fonts.add(mtf.lower())
+            _add_unc(
+                "host_font_substitution",
+                f"Template theme font '{mtf}' is not installed on the Linux rendering host; editable PPTX preserves template theme font inheritance, while LibreOffice substituted an installed font during PDF/PNG export.",
+                "Verified PDF font embedding and 0 tofu/replacement glyphs in render_record.json.",
+            )
 
     for mf in (val_rep.get("font_check") or {}).get("missing_fonts") or []:
-        _add_unc(
-            "host_font_substitution",
-            f"Template font '{mf}' is not installed on the rendering host and was substituted during LibreOffice PDF export.",
-            "Verified PDF font embedding and 0 tofu/replacement glyphs in render_record.json.",
-        )
+        if mf.lower() not in reported_missing_fonts:
+            reported_missing_fonts.add(mf.lower())
+            _add_unc(
+                "host_font_substitution",
+                f"Template font '{mf}' is not installed on the rendering host and was substituted during LibreOffice PDF export.",
+                "Verified PDF font embedding and 0 tofu/replacement glyphs in render_record.json.",
+            )
 
     for w in val_rep.get("warnings", []):
+        # Avoid duplicating host font warning already disclosed under host_font_substitution
+        if w.startswith("Declared fonts not installed on host:") and reported_missing_fonts:
+            continue
         _add_unc("validation_warning", w, "Check validation_report.json for details.")
 
     for e in val_rep.get("errors", []):
@@ -254,10 +285,10 @@ def assemble_result(
         limits.append("No editable PPTX output was generated.")
 
     r_status = render_rec.get("render_status")
-    if r_status != "ok":
+    if build_rep.get("output_pptx") and r_status != "ok":
         msg = "; ".join(render_rec.get("issues") or []) or f"Render status is '{r_status}'."
         limits.append(f"Preview rendering incomplete: {msg}")
-        uncertainty.append({"category": "render_unavailable", "slide_id": None, "description": msg, "mitigation": "Did not fabricate PDF/PNG previews."})
+        _add_unc("render_unavailable", msg, "Did not fabricate PDF/PNG previews.")
 
     # Determine honest overall status
     if not build_rep.get("output_pptx") and build_rep.get("build_status") != "fallback_outline":
@@ -326,25 +357,25 @@ def assemble_result(
                     "details": sd_edit,
                 }
             )
-    if val_rep.get("checked_at"):
-        change_log.append(
-            {
-                "timestamp": val_rep["checked_at"],
-                "step": "step3_check_deck",
-                "action": "validated_deck",
-                "details": val_rep.get("summary"),
-            }
-        )
     if render_rec.get("rendered_at"):
         change_log.append(
             {
                 "timestamp": render_rec["rendered_at"],
-                "step": "step4_render_and_record",
+                "step": "step3_render_and_record",
                 "action": f"rendered_previews_{render_rec.get('render_status')}",
                 "details": {
                     "pdf_path": render_rec.get("pdf_path"),
                     "png_count": len(render_rec.get("png_paths") or []),
                 },
+            }
+        )
+    if val_rep.get("checked_at"):
+        change_log.append(
+            {
+                "timestamp": val_rep["checked_at"],
+                "step": "step4_check_deck",
+                "action": "validated_deck",
+                "details": val_rep.get("summary"),
             }
         )
     for note in extra_change_notes or []:

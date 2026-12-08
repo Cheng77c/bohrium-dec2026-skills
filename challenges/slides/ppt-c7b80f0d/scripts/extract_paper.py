@@ -187,6 +187,289 @@ def _is_caption_text(text: str) -> Optional[Dict[str, Any]]:
     }
 
 
+_SUP_MAP = str.maketrans("0123456789+-−()", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻⁽⁾")
+_SUB_MAP = str.maketrans("0123456789+-−()", "₀₁₂₃₄₅₆₇₈₉₊₋₋₍₎")
+
+
+def _reconstruct_line_with_scripts(spans: List[Dict[str, Any]]) -> str:
+    """Reconstruct a PDF line from PyMuPDF spans while preserving scientific exponents (e.g. 8.65 × 10⁻⁴)."""
+    if not spans:
+        return ""
+    valid = [sp for sp in spans if sp.get("text")]
+    if not valid:
+        return ""
+    out_parts: List[str] = []
+    prev_sz = 0.0
+    prev_cy = 0.0
+    prev_h = 0.0
+    prev_x1 = -1e9
+    prev_txt = ""
+    for sp in valid:
+        txt = str(sp.get("text") or "")
+        sz = float(sp.get("size") or 0.0)
+        bb = sp.get("bbox") or (0.0, 0.0, 0.0, 0.0)
+        x0, x1 = float(bb[0]), float(bb[2])
+        cy = (float(bb[1]) + float(bb[3])) / 2.0
+        h = max(1.0, float(bb[3]) - float(bb[1]))
+        stripped = txt.strip()
+        if (
+            out_parts
+            and stripped
+            and prev_sz > 0.0
+            and sz > 0.0
+            and sz < prev_sz * 0.86
+            and len(stripped) <= 6
+            and all(ch in "0123456789+-−()" for ch in stripped)
+        ):
+            is_sup = cy < (prev_cy - prev_h * 0.14)
+            is_sub = cy > (prev_cy + prev_h * 0.14)
+            tail = prev_txt.rstrip()
+            if is_sup and (
+                tail.endswith(("10", "10−", "10-", "10⁻", "10⁺", "e", "e−", "e-", "e⁻"))
+                or (tail and (tail[-1].isalpha() or tail[-1] in ")°⁻⁺"))
+            ):
+                out_parts.append(stripped.translate(_SUP_MAP))
+                prev_txt += stripped.translate(_SUP_MAP)
+                prev_x1 = max(prev_x1, x1)
+                continue
+            if is_sub and tail and tail[-1].isalpha() and stripped in ("-1", "−1", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"):
+                out_parts.append(stripped.translate(_SUB_MAP))
+                prev_txt += stripped.translate(_SUB_MAP)
+                prev_x1 = max(prev_x1, x1)
+                continue
+        if (
+            out_parts
+            and stripped
+            and prev_x1 > -1e8
+            and (x0 - prev_x1) >= 1.5
+            and not prev_txt[-1:].isspace()
+            and not txt[:1].isspace()
+        ):
+            out_parts.append(" ")
+        out_parts.append(txt)
+        if stripped:
+            prev_sz, prev_cy, prev_h = sz, cy, h
+            prev_x1 = x1
+            prev_txt = txt
+    raw_line = "".join(out_parts)
+    # Normalize spaced/mixed scientific notation like "8.65 × 10 −4" or "10⁻4" -> "8.65 × 10⁻⁴", "10⁻⁴"
+    raw_line = re.sub(
+        r"(\d+(?:\.\d+)?\s*[×x]\s*10)\s*([+-−]\d{1,2})\b",
+        lambda m: f"{m.group(1)}{m.group(2).translate(_SUP_MAP)}",
+        raw_line,
+    )
+    raw_line = re.sub(
+        r"(10[⁻⁺])(\d{1,2})\b",
+        lambda m: f"{m.group(1)}{m.group(2).translate(_SUP_MAP)}",
+        raw_line,
+    )
+    return raw_line
+
+
+def _extract_in_text_mentions(
+    pages: List[Dict[str, Any]],
+    items: List[Dict[str, Any]],
+    max_mentions: int = 3,
+) -> None:
+    """Attach verbatim in-text sentences referencing each Figure/Table (with page number) for strict binding verification."""
+    for item in items:
+        disp = item.get("display_id") or ""
+        num = str(item.get("number") or "").strip()
+        kind = item.get("kind") or "figure"
+        if not num:
+            item["in_text_mentions"] = []
+            continue
+        if kind == "table":
+            pat = re.compile(rf"\b(?:Table|Tab\.?)\s*{re.escape(num)}\b", re.IGNORECASE)
+        else:
+            pat = re.compile(rf"\b(?:Figure|Fig\.?|Extended\s+Data\s+Fig\.?)\s*{re.escape(num)}(?:[a-z]|\s*\([a-z]\))?\b", re.IGNORECASE)
+        cap_head = (item.get("caption") or "")[:40].lower()
+        mentions: List[Dict[str, Any]] = []
+        seen = set()
+        for p in pages:
+            pno = p["page"]
+            txt = _clean_text(p.get("text", ""))
+            if not txt or len(txt) < 80:
+                continue
+            for sent in re.split(r"(?<=[.!?])\s+", txt):
+                s = sent.strip()
+                if not (30 <= len(s) <= 240):
+                    continue
+                if cap_head and cap_head[:24] in s.lower():
+                    continue
+                if pat.search(s):
+                    key = s[:48].lower()
+                    if key not in seen:
+                        seen.add(key)
+                        mentions.append({"page": pno, "text": s})
+                        if len(mentions) >= max_mentions:
+                            break
+            if len(mentions) >= max_mentions:
+                break
+        item["in_text_mentions"] = mentions
+
+
+def _find_ref_appendix_start_page(pages: List[Dict[str, Any]]) -> int:
+    """Find the earliest page (>= 3) containing a standalone References/Bibliography/Appendix heading line."""
+    heading_re = re.compile(
+        r"^\s*(?:[IVX0-9]+\.?\s+)?(?:References|Bibliography|Appendix(?:\s+[A-Z0-9])?|Supplemental\s+Material|Supplementary\s+Information)\s*[:.]?\s*$",
+        re.IGNORECASE,
+    )
+    for p in pages:
+        pno = int(p.get("page") or 0)
+        if pno < 3:
+            continue
+        for ln in (p.get("text") or "").splitlines():
+            s = ln.strip()
+            if 5 <= len(s) <= 38 and heading_re.match(s):
+                return pno
+    return len(pages) + 1
+
+
+def _is_axis_or_prose_line(nxt: str) -> bool:
+    """Reject plot axis labels, table cells, or prose sentences when joining split section numbers."""
+    s = nxt.strip()
+    if len(s) < 4 or len(s) > 78:
+        return True
+    if not re.match(r"^[A-Z]", s):
+        return True
+    if _CAPTION_START_RE.match(s):
+        return True
+    # Reject plot axis units, physics quantities, equation fragments, & table metric labels
+    if re.search(r"(?:\((?:s|ms|ns|nM|μM|µM|𝜇M|mM|Gy|eV|μm|µm|𝜇m|nmol|kGy)[^)]*\)|/\s*(?:s|eV)|win\s*%|agree\b|^\w+\s*=|\b(?:MeV|keV|GeV|TeV|nm|mm|cm)\b)", s, re.IGNORECASE):
+        return True
+    if re.search(r"[=<>±×|αβγδεπλσμ]|^(?:H2|H₂|VUV|PPO|DPO|SFT|Then|The\s+edge|The\s+effective|The\s+net)\b", s):
+        return True
+    if len(re.findall(r"\b[A-Za-z]{4,}\b", s)) == 0:
+        return True
+    if s.endswith(".") and len(s.split()) > 6:
+        return True
+    return False
+
+
+def _extract_split_and_inline_headings(lines: List[str]) -> List[Tuple[int, str]]:
+    """Extract section/subsection headings including PyMuPDF-split '6.2\\nCan DPO...' and RevTeX 'IV.\\nREFINED BOUNDS'."""
+    out: List[Tuple[int, str]] = []
+    skip_words = {
+        "abstract", "references", "bibliography", "appendix", "acknowledgments", "acknowledgements",
+        "supplemental", "supplementary", "ethics", "broader", "reproducibility", "checklist",
+    }
+    i = 0
+    n = len(lines)
+    while i < n:
+        ln = lines[i].strip()
+        # Case A: Split Roman numeral heading (RevTeX/APS: 'IV.' + 'REFINED BOUNDS' [+ continuation CAPS line])
+        if re.match(r"^[IVX]{1,4}\.$", ln) and i + 1 < n:
+            nxt = lines[i + 1].strip()
+            if not _is_axis_or_prose_line(nxt) and (nxt.isupper() or len(nxt.split()) <= 8):
+                full_h = f"{ln} {nxt}"
+                if i + 2 < n:
+                    nxt2 = lines[i + 2].strip()
+                    if nxt.isupper() and nxt2.isupper() and 3 <= len(nxt2) <= 45 and not re.match(r"^[IVX]{1,4}\.$", nxt2):
+                        full_h = f"{full_h} {nxt2}"
+                out.append((i + 1, re.sub(r"\s+", " ", full_h).strip()))
+                i += 2
+                continue
+        # Case B: Split Arabic section/subsection number ('3' + 'Results', '6.2' + 'Can DPO scale...')
+        m_num = re.match(r"^([1-9]\d?(?:\.[1-9]\d?)?)$", ln)
+        if m_num and i + 1 < n:
+            top_sec = int(m_num.group(1).split(".")[0])
+            nxt = lines[i + 1].strip()
+            if 1 <= top_sec <= 15 and not _is_axis_or_prose_line(nxt):
+                first_w = re.sub(r"[^a-z]", "", nxt.split()[0].lower()) if nxt.split() else ""
+                if first_w not in skip_words and len(re.findall(r"[A-Za-z]{3,}", nxt)) >= 1:
+                    out.append((i + 1, f"{m_num.group(1)} {nxt}"))
+                    i += 2
+                    continue
+        # Case C: Single-line numbered/Roman heading ('3.2 Radiolysis...', 'IV. REFINED BOUNDS', '6.2 Can DPO...')
+        m_one = re.match(r"^((?:[1-9]\d?(?:\.[1-9]\d?)?|[IVX]{1,4}\.)\s+[A-Z][^\n]{3,78})$", ln)
+        if m_one and not _CAPTION_START_RE.match(ln):
+            # Reject numbered list items inside proofs ('2. Every passive...' or '1. We show that...')
+            body_part = re.sub(r"^(?:[1-9]\d?(?:\.[1-9]\d?)?|[IVX]{1,4}\.)\s+", "", ln)
+            if not _is_axis_or_prose_line(body_part) and not re.match(r"^\d+\.\s+[A-Z][a-z]+\s+[a-z]+\s+[a-z]+", ln):
+                out.append((i, re.sub(r"\s+", " ", ln).strip()))
+        i += 1
+    return out
+
+
+def _build_result_sections(
+    pages: List[Dict[str, Any]],
+    sections: List[Dict[str, Any]],
+    figures: List[Dict[str, Any]],
+    tables: List[Dict[str, Any]],
+    ref_start_page: int,
+) -> List[Dict[str, Any]]:
+    """Build ordered list of main-body experimental/method/result sections (including split headings & subsections like 6.1–6.4)."""
+    skip_head_re = re.compile(
+        r"^(?:abstract|references|bibliography|acknowledg|appendix|supplemental|supplementary|ethics|broader impact|impact statement|reproducibility|author contribution|data availability|code availability|funding|conflict|checklist|model|\d+\.?\s*(?:references|appendix|acknowledg))",
+        re.IGNORECASE,
+    )
+    merged_secs: List[Dict[str, Any]] = []
+    seen_norm = set()
+
+    def _norm_h(h: str) -> str:
+        return re.sub(r"^(?:[1-9]\d?(?:\.[1-9]\d?)?\.?|[IVX]{1,4}\.)\s*", "", h.strip()).lower()
+
+    # First scan pages in reading order for split + single-line numbered/Roman headings (most accurate!)
+    for p in pages:
+        pno = int(p.get("page") or 0)
+        if pno >= ref_start_page or p.get("char_count", 0) < 80:
+            continue
+        lines = [ln.strip() for ln in (p.get("text") or "").splitlines() if ln.strip()]
+        for li, h_str in _extract_split_and_inline_headings(lines):
+            if skip_head_re.match(h_str) or skip_head_re.match(_norm_h(h_str)):
+                continue
+            nk = _norm_h(h_str)[:36]
+            if not nk or nk in seen_norm:
+                continue
+            seen_norm.add(nk)
+            merged_secs.append({"heading": h_str, "page": pno, "line_idx": li, "excerpt": " ".join(lines[li + 1 : li + 7])[:420]})
+
+    # Add any unnumbered standard headings (e.g. Introduction, Results, Discussion) not already captured
+    for s in sections:
+        h = (s.get("heading") or "").strip()
+        pno = int(s.get("page") or 0)
+        if pno >= ref_start_page or skip_head_re.match(h):
+            continue
+        # Reject numbered proof list items like "2. Every passive"
+        if re.match(r"^\d+\.\s+[A-Z][a-z]+\s+[a-z]+", h):
+            continue
+        nk = _norm_h(h)[:36]
+        if not nk or nk in seen_norm:
+            continue
+        seen_norm.add(nk)
+        merged_secs.append({"heading": h, "page": pno, "line_idx": 9999, "excerpt": s.get("excerpt") or ""})
+
+    merged_secs.sort(key=lambda x: (int(x["page"]), int(x.get("line_idx", 9999))))
+
+    out: List[Dict[str, Any]] = []
+    for i, sec in enumerate(merged_secs):
+        p_start = int(sec["page"])
+        p_end = int(merged_secs[i + 1]["page"]) if (i + 1 < len(merged_secs)) else max(p_start, ref_start_page - 1)
+        sec_figs = [f["display_id"] for f in figures if p_start <= int(f.get("page") or 0) <= p_end and not f.get("is_appendix")]
+        sec_tabs = [t["display_id"] for t in tables if p_start <= int(t.get("page") or 0) <= p_end and not t.get("is_appendix")]
+        h_low = (sec.get("heading") or "").lower()
+        is_intro = any(k in h_low for k in ("introduction", "background", "related work", "preliminar", "notation", "motivation"))
+        is_lim = any(k in h_low for k in ("limitation", "conclusion", "discussion", "future", "outlook", "summary", "relation to prior"))
+        role_guess = "intro" if is_intro else ("limitation" if is_lim else "core_section")
+        exc = _clean_text(sec.get("excerpt") or "")
+        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", exc) if 30 <= len(s.strip()) <= 200]
+        key_sent = sents[0] if sents else exc[:170]
+        out.append(
+            {
+                "section_id": f"SEC{i + 1:02d}",
+                "heading": sec["heading"],
+                "role": role_guess,
+                "start_page": p_start,
+                "end_page": p_end,
+                "figures": sec_figs[:6],
+                "tables": sec_tabs[:4],
+                "key_sentence": key_sent,
+            }
+        )
+    return out[:22]
+
+
 def _extract_sections_from_pages(pages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     sections: List[Dict[str, Any]] = []
     seen_titles = set()
@@ -1071,7 +1354,7 @@ def extract_with_fitz(
                 continue
             b_lines = []
             for ln in blk.get("lines", []):
-                lt = "".join(sp.get("text", "") for sp in ln.get("spans", []))
+                lt = _reconstruct_line_with_scripts(ln.get("spans", []))
                 if lt:
                     b_lines.append(lt)
             btxt = _sanitize_pdf_text("\n".join(b_lines))
@@ -1100,23 +1383,40 @@ def extract_with_fitz(
             # Also check first line or split inside block if two captions got merged
             cap = _is_caption_text(btext)
             if cap:
-                cid = cap["canonical_id"]
-                if cid and cid not in seen_ids:
-                    seen_ids.add(cid)
-                    cap["page"] = pno
-                    cap["caption_bbox"] = [round(v, 1) for v in blk[:4]]
-                    cap["image_path"] = None
-                    cap["crop_status"] = "pending" if cap["kind"] == "figure" else "table_text"
-                    if cap["kind"] == "figure":
-                        figures.append(cap)
-                    else:
-                        tables.append(cap)
+                # Guard against inline prose cross-references like "Table III. As a -> 1, ..." mistakenly matching as captions
+                is_prose_ref = (
+                    cap["kind"] == "table"
+                    and bool(re.match(r"^Table\s+[IVX0-9]+\.\s+(?:As|We|In|For|Here|Note|See|If|This|These|The\s+results)\b", btext))
+                    and not btext.startswith("TABLE ")
+                    and ":" not in btext[:28]
+                )
+                if not is_prose_ref:
+                    cid = cap["canonical_id"]
+                    if cid and cid not in seen_ids:
+                        seen_ids.add(cid)
+                        cap["page"] = pno
+                        cap["caption_bbox"] = [round(v, 1) for v in blk[:4]]
+                        cap["image_path"] = None
+                        cap["crop_status"] = "pending" if cap["kind"] == "figure" else "table_text"
+                        if cap["kind"] == "figure":
+                            figures.append(cap)
+                        else:
+                            tables.append(cap)
             else:
-                # Check line-by-line within block in case caption follows a short label
+                # Check line-by-line within block ONLY when preceding line is short (avoid mid-paragraph cross-refs)
                 lines = btext.splitlines()
                 for li, ln in enumerate(lines):
+                    if li > 0 and len(lines[li - 1].strip()) > 35:
+                        continue
                     cap2 = _is_caption_text(" ".join(lines[li : li + 5]))
                     if cap2:
+                        is_prose_ref2 = (
+                            cap2["kind"] == "table"
+                            and bool(re.match(r"^Table\s+[IVX0-9]+\.\s+(?:As|We|In|For|Here|Note|See|If|This|These)\b", ln.strip()))
+                            and not ln.strip().startswith("TABLE ")
+                        )
+                        if is_prose_ref2:
+                            continue
                         cid = cap2["canonical_id"]
                         if cid and cid not in seen_ids:
                             seen_ids.add(cid)
@@ -1140,6 +1440,9 @@ def extract_with_fitz(
         tables=tables,
         issues_out=issues,
     )
+
+    # Parse structured native tables (headers + key rows, bbox-aligned with exponent reconstruction & self-verification)
+    _extract_structured_tables_with_fitz(doc, tables, page_dicts=page_dicts, figures=figures, pages=pages)
 
     # Detect individual scanned / image-only pages (< 80 extracted chars) and save reference render
     scanned_pages: List[int] = []
@@ -1211,6 +1514,674 @@ def extract_with_fitz(
         "scanned_pages": scanned_pages,
         "scanned_page_images": scanned_page_images,
     }
+
+
+_SCI_NUM_RE = re.compile(
+    r"(?<![A-Za-z0-9_])([+-−]?\d+(?:,\d{3})*(?:\.\d+)?(?:\s*[×x]\s*10(?:[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+|\^[+-−]?\d+))?%?)(?![A-Za-z0-9_])"
+)
+_EQUATION_PROOF_ROW_RE = re.compile(
+    r"(?:Proof\.|Theorem\s+[A-Z]|Lemma\s+\d|Proposition\s+\d|Corollary\s+\d|\bwe\s+have\b|\bwhere\s+[a-z]\b|\bthus\b|\bsatisfies\b)",
+    re.IGNORECASE,
+)
+
+
+def _verify_table_cells_against_page(
+    headers: List[str],
+    data_rows: List[List[str]],
+    page_text: str,
+) -> Tuple[bool, float, List[str]]:
+    """Self-verify every numeric cell (including scientific exponent) against reconstructed page text."""
+    if not page_text.strip():
+        return True, 1.0, []
+    norm_page = re.sub(r"\s+", "", page_text).replace("−", "-")
+    total_num = 0
+    matched_num = 0
+    unverified: List[str] = []
+    for r in data_rows:
+        for cell in r:
+            for m in _SCI_NUM_RE.finditer(cell):
+                tok = m.group(1).strip()
+                if len(tok.replace(",", "").lstrip("+-−")) < 1:
+                    continue
+                total_num += 1
+                tok_norm = re.sub(r"\s+", "", tok).replace("−", "-")
+                if tok_norm in norm_page or tok_norm.rstrip("%") in norm_page:
+                    matched_num += 1
+                else:
+                    unverified.append(tok)
+    if total_num == 0:
+        return True, 1.0, []
+    ratio = matched_num / total_num
+    return (ratio >= 0.80), round(ratio, 3), unverified[:8]
+
+
+def _clean_table_grid(
+    raw_rows: List[List[Any]],
+    max_cols: int = 8,
+    max_rows: int = 10,
+    page_text: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Clean, validate, and self-verify an extracted table grid into a concise slide-ready native table_data dict."""
+    if not raw_rows or len(raw_rows) < 2:
+        return None
+    norm_rows: List[List[str]] = []
+    for r in raw_rows:
+        if not r:
+            continue
+        cells = [re.sub(r"\s+", " ", str(c or "")).strip() for c in r]
+        if not any(cells):
+            continue
+        row_joined = " ".join(cells)
+        # Reject surrounding prose/proof/equation rows scraped into tables
+        if _EQUATION_PROOF_ROW_RE.search(row_joined) and len(row_joined) > 38:
+            continue
+        if len(cells) >= 2 and sum(1 for c in cells if c) == 1 and len(row_joined) > 55:
+            continue
+        norm_rows.append(cells)
+    if len(norm_rows) < 2:
+        return None
+    n_cols = max(len(r) for r in norm_rows)
+    if n_cols < 2 or n_cols > 14:
+        return None
+    padded = [r + [""] * (n_cols - len(r)) for r in norm_rows]
+    keep_col_idxs = [ci for ci in range(n_cols) if any(r[ci] for r in padded)]
+    if len(keep_col_idxs) < 2:
+        return None
+    padded = [[r[ci] for ci in keep_col_idxs] for r in padded]
+    n_cols = len(keep_col_idxs)
+
+    headers = list(padded[0])
+    data_rows = list(padded[1:])
+    # Merge 2-line header when row 0 has empty cells and row 1 is mostly non-numeric labels
+    if data_rows:
+        r1_num_cells = sum(1 for c in data_rows[0] if re.search(r"\d", c))
+        if (sum(1 for h in headers if not h) >= max(1, n_cols // 2)) and r1_num_cells <= 1:
+            headers = [f"{a} {b}".strip() for a, b in zip(headers, data_rows[0])]
+            data_rows = data_rows[1:]
+    if not data_rows:
+        return None
+
+    # Require a genuine header row (NOT a numeric data row posing as header!)
+    non_empty_hdrs = [h for h in headers if h.strip()]
+    if len(non_empty_hdrs) < 2:
+        return None
+    hdr_pure_num = sum(1 for h in non_empty_hdrs if re.match(r"^[+-−]?\d+(?:\.\d+)?(?:\s*[×x]\s*10[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+)?%?$", h.strip()))
+    if hdr_pure_num / len(non_empty_hdrs) > 0.45:
+        return None
+
+    # Validate cell quality: reject prose paragraphs or mid-word-sliced headers
+    all_data_cells = [c for r in data_rows for c in r if c]
+    if not all_data_cells:
+        return None
+    avg_len = sum(len(c) for c in all_data_cells) / len(all_data_cells)
+    num_ratio = sum(1 for c in all_data_cells if re.search(r"\d", c)) / len(all_data_cells)
+    if avg_len > 44.0 or (num_ratio < 0.25 and len(data_rows) < 3):
+        return None
+    # Reject concatenated multi-number cells like "1.000058211464 1.000000005820083" or glued decimals (column alignment failed!)
+    multi_num_cells = sum(1 for c in all_data_cells if len(re.findall(r"\d+\.\d+", c)) >= 2 and not re.search(r"[-–—±/]", c))
+    if multi_num_cells >= max(2, len(all_data_cells) // 5):
+        return None
+    # Reject corrupted/clipped symbol-only header rows or unbalanced punctuation (e.g. ");" from mid-column crop)
+    garbage_hdrs = sum(1 for h in headers if h.strip() and (not re.search(r"[A-Za-z0-9α-ωΑ-ΩΔΨ%]", h.strip()) or re.match(r"^[\)\];:,]", h.strip())))
+    if garbage_hdrs >= 1:
+        return None
+    if num_ratio < 0.12 and any(re.match(r"^[a-z]{2,}", r[0]) for r in data_rows[:4] if r and r[0]):
+        return None
+
+    # Safe row-group forward-fill on col 0 when col 0 is a sparse group label (e.g. Electrons / VUV) and col 1 is dense
+    if n_cols >= 3 and len(data_rows) >= 3:
+        c0_filled = [i for i, r in enumerate(data_rows) if r[0].strip()]
+        c0_empty = [i for i, r in enumerate(data_rows) if not r[0].strip()]
+        if c0_filled and c0_empty and c0_filled[0] == 0 and all(data_rows[i][1].strip() for i in c0_empty):
+            last_g = ""
+            for r in data_rows:
+                if r[0].strip():
+                    last_g = r[0].strip()
+                elif last_g:
+                    r[0] = last_g
+
+    # Select up to max_cols (always keep col 0 row label + richest columns)
+    orig_cols = n_cols
+    orig_rows = len(data_rows)
+    if n_cols > max_cols:
+        col_scores = []
+        for ci in range(1, n_cols):
+            filled = sum(1 for r in data_rows if r[ci])
+            has_num = sum(1 for r in data_rows if re.search(r"\d", r[ci]))
+            col_scores.append((has_num * 2 + filled, ci))
+        col_scores.sort(key=lambda x: (-x[0], x[1]))
+        chosen_cols = [0] + sorted(ci for _, ci in col_scores[: max_cols - 1])
+        headers = [headers[ci] for ci in chosen_cols]
+        data_rows = [[r[ci] for ci in chosen_cols] for r in data_rows]
+
+    headers = [(h[:34] if h else ("Metric" if i == 0 else f"Col {i+1}")) for i, h in enumerate(headers)]
+    # Never truncate decimals inside numeric cells; only trim long descriptive labels cleanly
+    clean_data: List[List[str]] = []
+    for r in data_rows[:max_rows]:
+        row_out = []
+        for c in r:
+            if len(c) > 44 and not re.search(r"\d", c):
+                row_out.append(c[:44].rstrip())
+            else:
+                row_out.append(c)
+        clean_data.append(row_out)
+    if not clean_data:
+        return None
+
+    # Self-verify numeric cells against reconstructed page text (preserves scientific exponents!)
+    ok_ver, ver_ratio, unv = _verify_table_cells_against_page(headers, clean_data, page_text)
+    if not ok_ver:
+        return None
+
+    return {
+        "headers": headers,
+        "rows": clean_data,
+        "total_rows": orig_rows,
+        "total_cols": orig_cols,
+        "truncated": (orig_rows > len(clean_data)) or (orig_cols > len(headers)),
+        "cell_verification_ratio": ver_ratio,
+        "unverified_cells": unv,
+    }
+
+
+def _reconstruct_cell_text_from_clip(page: Any, cell_bbox: Tuple[float, float, float, float]) -> str:
+    """Reconstruct exact text (with superscript exponents like ×10⁻⁴) inside a PyMuPDF table cell bbox."""
+    import fitz  # type: ignore
+
+    try:
+        d = page.get_text("dict", clip=fitz.Rect(cell_bbox), flags=fitz.TEXT_PRESERVE_WHITESPACE) or {}
+        lines_out: List[str] = []
+        for blk in d.get("blocks", []):
+            if blk.get("type") != 0:
+                continue
+            for ln in blk.get("lines", []):
+                lt = _reconstruct_line_with_scripts(ln.get("spans", [])).strip()
+                if lt:
+                    lines_out.append(lt)
+        return _sanitize_pdf_text(" ".join(lines_out)).strip()
+    except Exception:
+        return ""
+
+
+def _parse_table_by_bbox_columns(
+    page: Any,
+    clip_rect: Any,
+    h_rules: List[Tuple[float, float, float]],
+    page_text: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Bbox-aligned parser for LaTeX booktabs / borderless tables with span-level exponent reconstruction."""
+    import fitz  # type: ignore
+
+    try:
+        d = page.get_text("dict", clip=clip_rect, flags=fitz.TEXT_PRESERVE_WHITESPACE) or {}
+    except Exception:
+        return None
+
+    # Collect visual span-reconstructed segments (x0, y0, x1, y1, text) inside clip_rect
+    raw_segs: List[Tuple[float, float, float, float, str]] = []
+    for blk in d.get("blocks", []):
+        if blk.get("type") != 0:
+            continue
+        for ln in blk.get("lines", []):
+            spans = [sp for sp in (ln.get("spans") or []) if (sp.get("text") or "").strip()]
+            if not spans:
+                continue
+            spans.sort(key=lambda sp: sp["bbox"][0])
+            # Group spans horizontally into cell-segments whenever horizontal gap >= 4.2pt
+            cur_grp: List[Dict[str, Any]] = [spans[0]]
+            for sp in spans[1:]:
+                gap = float(sp["bbox"][0]) - float(cur_grp[-1]["bbox"][2])
+                if gap >= 4.2:
+                    txt = _sanitize_pdf_text(_reconstruct_line_with_scripts(cur_grp)).strip()
+                    if txt:
+                        raw_segs.append((
+                            min(float(x["bbox"][0]) for x in cur_grp),
+                            min(float(x["bbox"][1]) for x in cur_grp),
+                            max(float(x["bbox"][2]) for x in cur_grp),
+                            max(float(x["bbox"][3]) for x in cur_grp),
+                            txt,
+                        ))
+                    cur_grp = [sp]
+                else:
+                    cur_grp.append(sp)
+            txt = _sanitize_pdf_text(_reconstruct_line_with_scripts(cur_grp)).strip()
+            if txt:
+                raw_segs.append((
+                    min(float(x["bbox"][0]) for x in cur_grp),
+                    min(float(x["bbox"][1]) for x in cur_grp),
+                    max(float(x["bbox"][2]) for x in cur_grp),
+                    max(float(x["bbox"][3]) for x in cur_grp),
+                    txt,
+                ))
+
+    if len(raw_segs) < 6:
+        return None
+
+    # Group segments into rows by y-center (tol = 3.8pt)
+    raw_segs.sort(key=lambda s: ((s[1] + s[3]) / 2.0, s[0]))
+    row_groups: List[List[Tuple[float, float, float, float, str]]] = []
+    for seg in raw_segs:
+        sy = (seg[1] + seg[3]) / 2.0
+        if not row_groups or abs(sy - ((row_groups[-1][0][1] + row_groups[-1][0][3]) / 2.0)) > 3.8:
+            row_groups.append([seg])
+        else:
+            row_groups[-1].append(seg)
+    if len(row_groups) < 2:
+        return None
+
+    # Identify booktabs midrule separating header from data rows (strictly between first row and first pure-numeric data row!)
+    row_ys = [sum((s[1] + s[3]) / 2.0 for s in rg) / len(rg) for rg in row_groups]
+    first_row_y = row_ys[0]
+    last_row_y = row_ys[-1]
+    in_clip_rules = sorted([ry for ry, _, _ in h_rules if first_row_y + 2.0 < ry < last_row_y - 2.0])
+    midrule_y: Optional[float] = None
+    if in_clip_rules:
+        # Find the first genuine numeric data row (>=2 purely numeric cells or >=1 scientific/decimal cell)
+        pure_num_re = re.compile(r"^[+-−]?\d+(?:\.\d+)?(?:\s*[×x]\s*10[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+)?%?$")
+        first_data_y = None
+        for r_i, rg in enumerate(row_groups):
+            if r_i == 0:
+                continue
+            n_pure = sum(1 for s in rg if pure_num_re.match(s[4].strip()))
+            if n_pure >= 2 or (n_pure >= 1 and len(rg) >= 2 and not re.search(r"\b(?:Temp|Layer|Model|Source)\b", " ".join(s[4] for s in rg), re.I)):
+                first_data_y = row_ys[r_i]
+                break
+        if first_data_y is not None:
+            above_data_rules = [ry for ry in in_clip_rules if ry < first_data_y]
+            midrule_y = above_data_rules[-1] if above_data_rules else in_clip_rules[0]
+        else:
+            midrule_y = in_clip_rules[0]
+
+    # Build column x-intervals STRICTLY from data/body rows (never from spanning super-headers above midrule!)
+    data_row_groups = [
+        rg for rg in row_groups
+        if (midrule_y is not None and (sum((s[1] + s[3]) / 2.0 for s in rg) / len(rg)) >= midrule_y)
+        or (midrule_y is None and sum(1 for s in rg if re.search(r"\d", s[4])) >= 1)
+    ]
+    if len(data_row_groups) < 2:
+        data_row_groups = row_groups[1:] if len(row_groups) >= 2 else row_groups
+
+    intervals: List[Tuple[float, float]] = []
+    for rg in data_row_groups:
+        if len(rg) == 1 and (rg[0][2] - rg[0][0]) > clip_rect.width * 0.48:
+            continue
+        for x0, _, x1, _, _ in rg:
+            # Skip single wide spanning tokens even in multi-token rows
+            if (x1 - x0) > clip_rect.width * 0.48:
+                continue
+            intervals.append((x0, x1))
+    if not intervals:
+        return None
+    intervals.sort()
+    col_bins: List[List[float]] = [[intervals[0][0], intervals[0][1]]]
+    for x0, x1 in intervals[1:]:
+        if x0 <= col_bins[-1][1] + 2.0:
+            col_bins[-1][1] = max(col_bins[-1][1], x1)
+        else:
+            col_bins.append([x0, x1])
+    if len(col_bins) < 2 or len(col_bins) > 16:
+        return None
+
+    def _assign_col(x0: float, x1: float) -> int:
+        xc = (x0 + x1) / 2.0
+        best_ci = 0
+        best_d = 1e9
+        for ci, (bx0, bx1) in enumerate(col_bins):
+            if bx0 - 2.5 <= xc <= bx1 + 2.5:
+                return ci
+            dist = min(abs(xc - bx0), abs(xc - bx1))
+            if dist < best_d:
+                best_d = dist
+                best_ci = ci
+        return best_ci
+
+    grid_rows: List[Tuple[float, List[str]]] = []
+    for rg in row_groups:
+        row_y = sum((s[1] + s[3]) / 2.0 for s in rg) / len(rg)
+        # Skip pure spanning group-title rows above midrule when multiple header rows exist
+        if midrule_y is not None and row_y < midrule_y and len(rg) == 1 and (rg[0][2] - rg[0][0]) > clip_rect.width * 0.45:
+            continue
+        row_cells = [""] * len(col_bins)
+        for x0, _, x1, _, txt in sorted(rg, key=lambda s: s[0]):
+            ci = _assign_col(x0, x1)
+            row_cells[ci] = f"{row_cells[ci]} {txt}".strip() if row_cells[ci] else txt
+        filled = [c for c in row_cells if c]
+        if len(filled) == 1 and len(filled[0]) > 60 and len(grid_rows) >= 2:
+            break
+        grid_rows.append((row_y, row_cells))
+
+    if len(grid_rows) < 2:
+        return None
+
+    # Merge multi-line header rows above midrule_y cleanly
+    if midrule_y is not None:
+        hdr_parts = [r for ry, r in grid_rows if ry < midrule_y]
+        body_parts = [r for ry, r in grid_rows if ry >= midrule_y]
+        if hdr_parts and body_parts:
+            merged_hdr = [""] * len(col_bins)
+            for hp in hdr_parts:
+                for ci in range(len(col_bins)):
+                    if hp[ci]:
+                        merged_hdr[ci] = f"{merged_hdr[ci]} {hp[ci]}".strip() if merged_hdr[ci] else hp[ci]
+            aligned = [merged_hdr] + body_parts
+        else:
+            aligned = [r for _, r in grid_rows]
+    else:
+        aligned = [r for _, r in grid_rows]
+
+    return _clean_table_grid(aligned, page_text=page_text)
+
+
+def _extract_structured_tables_with_fitz(
+    doc: Any,
+    tables: List[Dict[str, Any]],
+    page_dicts: Optional[Dict[int, Dict[str, Any]]] = None,
+    figures: Optional[List[Dict[str, Any]]] = None,
+    pages: Optional[List[Dict[str, Any]]] = None,
+) -> None:
+    """Populate tab['parsed_table'] & tab['verbatim_table_text'] using PyMuPDF find_tables() + bbox-aligned booktabs parser."""
+    import fitz  # type: ignore
+
+    pdicts = page_dicts or {}
+    body_font_size = _estimate_body_font_size_from_dicts(pdicts)
+    page_text_map = {int(p["page"]): p.get("text", "") for p in (pages or []) if p.get("page")}
+
+    # Determine References / Appendix boundary page via standalone heading lines only
+    ref_start_page = _find_ref_appendix_start_page(pages or [])
+
+    for tab in tables:
+        pno = int(tab.get("page") or 0)
+        disp = tab.get("display_id") or ""
+        tab["is_appendix"] = bool((pno >= ref_start_page) or re.match(r"^(?:Table|Tab\.?)\s*[SA]\d+", disp, re.I))
+
+    for tab in tables[:12]:
+        pno = int(tab.get("page") or 0)
+        cb = tab.get("caption_bbox")
+        if not pno or not (1 <= pno <= len(doc)) or not cb:
+            continue
+        page = doc[pno - 1]
+        pw, ph = float(page.rect.width), float(page.rect.height)
+        cap_r = fitz.Rect(cb)
+
+        # Respect caption column width tightly so 2-column tables never bleed into adjacent prose columns
+        is_narrow_cap = cap_r.width < pw * 0.56
+        if is_narrow_cap:
+            cx0 = max(12.0, cap_r.x0 - 6.0)
+            cx1 = min(pw - 12.0, cap_r.x1 + 8.0)
+        else:
+            cx0, cx1 = max(12.0, pw * 0.03), min(pw - 12.0, pw * 0.97)
+        col_w = cx1 - cx0
+
+        # Collect horizontal rules inside this column (booktabs toprule/midrule/bottomrule give exact table boundaries!)
+        h_rules: List[Tuple[float, float, float]] = []
+        try:
+            for drw in page.get_drawings():
+                r = drw.get("rect")
+                if not r:
+                    continue
+                if r.height <= 3.5 and r.width >= max(80.0, col_w * 0.42) and r.x0 >= cx0 - 16.0 and r.x1 <= cx1 + 16.0:
+                    h_rules.append((float((r.y0 + r.y1) / 2.0), float(r.x0), float(r.x1)))
+        except Exception:
+            pass
+        h_rules.sort(key=lambda x: x[0])
+
+        # Collect body prose obstacles & other captions in this column to hard-bound the table clip
+        other_cap_rects = [
+            fitz.Rect(x["caption_bbox"])
+            for x in (tables + (figures or []))
+            if x is not tab and int(x.get("page") or 0) == pno and x.get("caption_bbox")
+        ]
+        body_blocks, _ = _classify_page_text_blocks(page, body_font_size, [cap_r] + other_cap_rects, cached_pdict=pdicts.get(pno))
+        col_obstacles: List[Any] = []
+        for bb in body_blocks:
+            br = bb["rect"]
+            if br.x1 < cx0 + 10.0 or br.x0 > cx1 - 10.0:
+                continue
+            if is_narrow_cap and (min(br.x1, cx1) - max(br.x0, cx0)) < br.width * 0.4:
+                continue
+            col_obstacles.append(br)
+        for ocr in other_cap_rects:
+            if not (ocr.x1 < cx0 + 10.0 or ocr.x0 > cx1 - 10.0):
+                col_obstacles.append(ocr)
+
+        # Also include cropped figure bboxes as hard obstacles so a table NEVER grabs a figure above/below it!
+        for fig_o in (figures or []):
+            if int(fig_o.get("page") or 0) == pno and fig_o.get("crop_bbox"):
+                fb = fitz.Rect(fig_o["crop_bbox"])
+                if not (fb.x1 < cx0 + 10.0 or fb.x0 > cx1 - 10.0):
+                    col_obstacles.append(fb)
+
+        # Compute tightly bounded below-caption and above-caption clips (prefer booktabs rule span if found!)
+        below_y0 = min(ph - 20.0, cap_r.y1 + 1.5)
+        below_y1 = min(ph - 18.0, cap_r.y1 + ph * 0.45)
+        for obs in col_obstacles:
+            if obs.y0 >= below_y0 + 16.0:
+                below_y1 = min(below_y1, obs.y0 - 2.0)
+        rules_below = [ry for ry, _, _ in h_rules if below_y0 - 4.0 <= ry <= below_y1 + 6.0]
+        if len(rules_below) >= 2 and (rules_below[0] - below_y0) <= 36.0:
+            below_y0 = max(cap_r.y1 + 1.2, rules_below[0] - 0.5)
+            below_y1 = min(below_y1 + 4.0, rules_below[-1] + 3.0)
+
+        above_y1 = max(22.0, cap_r.y0 - 1.5)
+        above_y0 = max(18.0, cap_r.y0 - ph * 0.45)
+        for obs in col_obstacles:
+            if obs.y1 <= above_y1 - 16.0:
+                above_y0 = max(above_y0, obs.y1 + 2.0)
+        rules_above = [ry for ry, _, _ in h_rules if above_y0 - 6.0 <= ry <= above_y1 + 4.0]
+        if len(rules_above) >= 2 and (above_y1 - rules_above[-1]) <= 36.0:
+            above_y0 = max(above_y0 - 4.0, rules_above[0] - 3.0)
+            above_y1 = min(above_y1 + 2.0, rules_above[-1] + 2.0)
+
+        # Prefer below-caption (standard academic convention), switching to above-caption when booktabs rules sit right above caption and none below
+        clips = [
+            fitz.Rect(cx0, below_y0, cx1, below_y1),
+            fitz.Rect(cx0, above_y0, cx1, above_y1),
+        ]
+        if len(rules_above) >= 2 and len(rules_below) < 2 and (cap_r.y0 - rules_above[-1]) <= 36.0:
+            clips.reverse()
+
+        ptxt = page_text_map.get(pno, "")
+        parsed: Optional[Dict[str, Any]] = None
+        best_clip_for_verbatim: Optional[Any] = None
+
+        for clip in clips:
+            if clip.height < 28.0 or clip.width < 100.0:
+                continue
+            if best_clip_for_verbatim is None:
+                best_clip_for_verbatim = clip
+            # 1. Try PyMuPDF native ruled find_tables() with span-level cell exponent reconstruction
+            try:
+                tf = page.find_tables(clip=clip, vertical_strategy="lines", horizontal_strategy="lines")
+                for tbl in getattr(tf, "tables", []) or []:
+                    rebuilt_rows: List[List[str]] = []
+                    if hasattr(tbl, "rows") and tbl.rows:
+                        for row_obj in tbl.rows:
+                            rcells = []
+                            for cbbox in getattr(row_obj, "cells", []) or []:
+                                if cbbox is None:
+                                    rcells.append("")
+                                else:
+                                    rcells.append(_reconstruct_cell_text_from_clip(page, cbbox))
+                            rebuilt_rows.append(rcells)
+                    else:
+                        rebuilt_rows = tbl.extract() or []
+                    cand = _clean_table_grid(rebuilt_rows, page_text=ptxt)
+                    if cand is not None:
+                        parsed = cand
+                        best_clip_for_verbatim = clip
+                        break
+            except Exception:
+                pass
+            if parsed is not None:
+                break
+
+            # 2. Bbox-aligned booktabs / borderless parser with span-level exponent reconstruction
+            cand_w = _parse_table_by_bbox_columns(page, clip, h_rules, page_text=ptxt)
+            if cand_w is not None:
+                parsed = cand_w
+                best_clip_for_verbatim = clip
+                break
+
+        if parsed is not None:
+            tab["parsed_table"] = parsed
+            tab["table_parse_uncertain"] = False
+        else:
+            tab["table_parse_uncertain"] = True
+
+        # Save a concise verbatim exponent-preserving text excerpt strictly from the bounded table clip
+        if best_clip_for_verbatim is not None and best_clip_for_verbatim.height >= 24.0:
+            try:
+                cd = page.get_text("dict", clip=best_clip_for_verbatim, flags=fitz.TEXT_PRESERVE_WHITESPACE) or {}
+                v_lines: List[str] = []
+                for blk in cd.get("blocks", []):
+                    if blk.get("type") != 0:
+                        continue
+                    for ln in blk.get("lines", []):
+                        lt = _sanitize_pdf_text(_reconstruct_line_with_scripts(ln.get("spans", []))).strip()
+                        if lt:
+                            v_lines.append(lt)
+                tab["verbatim_table_text"] = "\n".join(v_lines)[:1200]
+            except Exception:
+                pass
+
+
+def _extract_authors_and_venue(
+    pages: List[Dict[str, Any]],
+    metadata: Dict[str, Any],
+    title: str,
+) -> Tuple[str, str]:
+    """Extract clean author string and venue/date/arXiv identifier from Page 1 + PDF metadata."""
+    p1 = pages[0].get("text", "") if pages else ""
+    p1_lines = [ln.strip() for ln in p1.splitlines() if ln.strip()]
+
+    # Venue / arXiv / journal / year (scan strictly header lines BEFORE Abstract; case-sensitive to avoid prose matches)
+    pre_abs_lines: List[str] = []
+    for ln in p1_lines[:22]:
+        if re.match(r"^(?:Abstract|摘要|1\.?\s+Introduction|I\.?\s+Introduction)\b", ln, re.I):
+            break
+        pre_abs_lines.append(ln)
+    venue = ""
+    head_blob = "\n".join(pre_abs_lines)
+    m_arxiv = re.search(r"\barXiv:\s*\d{4}\.\d{4,5}(?:v\d+)?(?:\s*\[[^\]]+\])?(?:\s+\d{1,2}\s+[A-Za-z]+\s+\d{4})?", head_blob)
+    if m_arxiv:
+        venue = re.sub(r"\s+", " ", m_arxiv.group(0)).strip()
+    if not venue:
+        m_conf = re.search(
+            r"(?:^|\n)\s*((?:NeurIPS|ICML|ICLR|CVPR|ECCV|ICCV|ACL|EMNLP|AAAI|PNAS|J\.\s*Am\.\s*Chem\.\s*Soc\.|Phys\.\s*Rev\.|Published\s+(?:at|in)\s+|Proceedings\s+of\s+|Preprint\b)[^\n]{0,60})",
+            head_blob,
+        )
+        if m_conf:
+            venue = re.sub(r"\s+", " ", m_conf.group(1)).strip().rstrip(".,;")
+    if not venue:
+        m_yr = re.search(r"\b(20[12]\d)\b", head_blob)
+        if m_yr:
+            venue = m_yr.group(1)
+
+    # Authors: prefer clean PDF metadata author, else lines between title and Abstract on p.1
+    authors = (metadata.get("author") or "").strip()
+    if authors and (len(authors) < 3 or authors.lower() in ("unknown", "author", "user", "latex")):
+        authors = ""
+    if not authors:
+        title_words = {w.lower() for w in re.findall(r"[A-Za-z]{4,}", title or "")}
+        cand_lines: List[str] = []
+        started = False
+        for ln in p1_lines[:24]:
+            if re.match(r"^(?:Abstract|摘要|1\.?\s+Introduction|I\.?\s+Introduction)\b", ln, re.I):
+                break
+            if re.match(r"^(?:arXiv:|Preprint|Published|Proceedings|Copyright|Permission|http|www\.|DOI:|Keywords|\d+$)", ln, re.I):
+                continue
+            ln_words = {w.lower() for w in re.findall(r"[A-Za-z]{4,}", ln)}
+            if title_words and ln_words and (len(title_words & ln_words) / max(1, len(ln_words))) >= 0.55:
+                started = True
+                continue
+            if started or len(cand_lines) > 0:
+                if "@" in ln or re.search(r"\b(?:correspondence|equal contribution|code available)\b", ln, re.I):
+                    continue
+                if 4 <= len(ln) <= 130:
+                    cand_lines.append(ln)
+                    if len(cand_lines) >= 2:
+                        break
+        authors = " | ".join(cand_lines)
+    authors = re.sub(r"\s+", " ", authors).strip()[:120]
+    return authors, venue[:80]
+
+
+def _extract_limitation_snippets(pages: List[Dict[str, Any]], sections: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Extract verbatim limitation / open-problem / scope sentences from Discussion/Limitations/Conclusion pages."""
+    lim_pages: List[int] = []
+    for sec in sections:
+        h = (sec.get("heading") or "").lower()
+        if any(k in h for k in ("limitation", "discussion", "conclusion", "future", "open", "outlook", "caveat", "summary", "scope")):
+            if sec["page"] not in lim_pages:
+                lim_pages.append(sec["page"])
+    # Also inspect last 2 non-reference pages as fallback
+    non_ref_pages = [
+        p["page"]
+        for p in pages
+        if p.get("char_count", 0) >= 80
+        and not re.match(r"^(?:References|Bibliography|参考文献)\b", (p.get("text") or "").strip()[:40], re.I)
+    ]
+    for pno in non_ref_pages[-2:]:
+        if pno not in lim_pages:
+            lim_pages.append(pno)
+
+    lim_re = re.compile(
+        r"\b(?:limitation|limitations|caveat|future work|open problem|remain|remains|however|challenge|challenging|assume|assumption|scope|cannot|restricted|only|boundary|trade-?off|bottleneck)\b",
+        re.IGNORECASE,
+    )
+    page_map = {p["page"]: p.get("text", "") for p in pages}
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for pno in lim_pages:
+        txt = _clean_text(page_map.get(pno, ""))
+        # Stop at References heading on the same page
+        ref_m = re.search(r"\b(?:References|Acknowledgments|Acknowledgements|参考文献)\b", txt)
+        if ref_m:
+            txt = txt[: ref_m.start()]
+        for sent in re.split(r"(?<=[.!?])\s+", txt):
+            s = sent.strip()
+            if 55 <= len(s) <= 210 and lim_re.search(s):
+                key = s[:50].lower()
+                if key not in seen:
+                    seen.add(key)
+                    out.append({"page": pno, "text": s})
+                    if len(out) >= 6:
+                        return out
+    return out
+
+
+def _extract_key_equations(pages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Extract up to 4 clean numbered display equations from paper text for slide equation cards."""
+    eqs: List[Dict[str, Any]] = []
+    seen_labels = set()
+    eq_num_re = re.compile(r"^\s*(.{10,95}?)\s+\((\d{1,2})\)\s*$")
+    math_sig_re = re.compile(r"[=≈≤≥∑∫∂∇α-ωΑ-Ω±×·]")
+    for p in pages:
+        pno = p["page"]
+        txt = p.get("text", "")
+        if len(txt) < 80:
+            continue
+        for ln in txt.splitlines():
+            s = re.sub(r"\s+", " ", ln).strip()
+            m = eq_num_re.match(s)
+            if not m:
+                continue
+            body, num = m.group(1).strip(), m.group(2)
+            label = f"Eq. {num}"
+            if label in seen_labels:
+                continue
+            # Filter out prose lines ending in a parenthetical number like "see Section (2)"
+            words = body.split()
+            if len(words) > 14 or "=" not in body or not math_sig_re.search(body):
+                continue
+            if re.search(r"\b(?:the|that|with|from|which|where|when|this|these|table|figure)\b", body, re.I) and len(words) > 7:
+                continue
+            seen_labels.add(label)
+            eqs.append({"page": pno, "label": label, "unicode_fallback": body, "latex": ""})
+            if len(eqs) >= 4:
+                return eqs
+    return eqs
+
 
 
 def _extract_captions_from_plain_pages(pages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -1573,9 +2544,33 @@ def extract_paper(
 
     sections = _extract_sections_from_pages(pages)
     formula_signals = _detect_formula_signals(pages)
+    garbled_formula_pages = [fs["page"] for fs in formula_signals if fs.get("garbled_glyph_count", 0) >= 2]
+    if garbled_formula_pages:
+        issues.append(
+            {
+                "code": "garbled_formula_glyphs",
+                "severity": "warning",
+                "pages": garbled_formula_pages,
+                "message": f"Page(s) {garbled_formula_pages} contain >=2 replacement/garbled math glyphs (U+FFFD); verify formulas carefully against PDF before placing on slides.",
+            }
+        )
     verbatim_snippets, observed_unicode_units = _extract_verbatim_snippets(
         pages, raw.get("tables", []), raw.get("figures", [])
     )
+    # Attach in-text verbatim mentions to every figure & table for accurate binding verification
+    _extract_in_text_mentions(pages, raw.get("figures", []), max_mentions=3)
+    _extract_in_text_mentions(pages, raw.get("tables", []), max_mentions=2)
+
+    # Mark appendix boundary for figures & build main-body result_sections map
+    ref_start_page = _find_ref_appendix_start_page(pages)
+    for f in raw.get("figures", []):
+        f_disp = f.get("display_id") or ""
+        f["is_appendix"] = bool(int(f.get("page") or 0) >= ref_start_page or re.match(r"^(?:Fig\.?|Figure)\s*[SA]\d+", f_disp, re.I))
+    for t in raw.get("tables", []):
+        if "is_appendix" not in t:
+            t_disp = t.get("display_id") or ""
+            t["is_appendix"] = bool(int(t.get("page") or 0) >= ref_start_page or re.match(r"^(?:Table|Tab\.?)\s*[SA]\d+", t_disp, re.I))
+    result_sections = _build_result_sections(pages, sections, raw.get("figures", []), raw.get("tables", []), ref_start_page)
 
     # Extract quantitative facts with page context
     numeric_facts: List[Dict[str, Any]] = []
@@ -1601,6 +2596,9 @@ def extract_paper(
             )
 
     title, abstract = _guess_title_and_abstract(pages, raw.get("metadata", {}))
+    extracted_authors, extracted_venue = _extract_authors_and_venue(pages, raw.get("metadata", {}), title)
+    limitation_snippets = _extract_limitation_snippets(pages, sections)
+    extracted_equations = _extract_key_equations(pages)
 
     # Warn if figures couldn't be cropped or triggered border-ink clip warning
     uncropped = [f["display_id"] for f in raw.get("figures", []) if not f.get("image_path")]
@@ -1622,32 +2620,47 @@ def extract_paper(
             }
         )
 
-    # Build ranked key_results_checklist (main result tables + key numbers, numbered equations, main data figures)
+    # Build ranked key_results_checklist strictly from MAIN-BODY non-scanned tables (preserving scientific exponents & full parsed cells!)
     page_text_map = {p["page"]: p.get("text", "") for p in pages}
+    scanned_set = set(raw.get("scanned_pages") or [])
     key_tables_checklist: List[Dict[str, Any]] = []
-    num_tok_re = re.compile(r"(?<![A-Za-z0-9_])([+-−]?\d+(?:,\d{3})*(?:\.\d+)?%?)(?![A-Za-z0-9_])")
-    for tab in raw.get("tables", [])[:10]:
-        pno = tab.get("page")
-        ptxt = page_text_map.get(pno, "")
+    for tab in raw.get("tables", []):
+        pno = int(tab.get("page") or 0)
+        if tab.get("is_appendix") or pno in scanned_set:
+            continue
         cap = (tab.get("caption") or "").strip()
         disp = tab.get("display_id", "Table")
-        anchor = cap[:36] if len(cap) >= 12 else disp
-        pos = ptxt.find(anchor) if ptxt else -1
-        window = ptxt[pos : pos + 1400] if pos >= 0 else ptxt[:1200]
-        # Filter out pure small integers (row indices / years) to focus on salient quantitative table entries
         nums: List[str] = []
         seen_n = set()
-        for m_n in num_tok_re.finditer(window):
-            tok = m_n.group(1)
-            if tok in seen_n:
-                continue
-            if re.match(r"^(?:19|20)\d{2}$", tok):
-                continue
-            if "." in tok or "%" in tok or len(tok.replace(",", "").lstrip("+-−")) >= 3:
-                seen_n.add(tok)
-                nums.append(tok)
-            if len(nums) >= 10:
-                break
+        # Prefer structured parsed_table cells (full table coverage, including 2-digit percentages & scientific exponents)
+        ptbl = tab.get("parsed_table")
+        if ptbl and ptbl.get("rows"):
+            for row in ptbl["rows"]:
+                for cell in row:
+                    for m_n in _SCI_NUM_RE.finditer(str(cell)):
+                        tok = re.sub(r"\s+", "", m_n.group(1))
+                        if tok in seen_n or re.match(r"^(?:19|20)\d{2}$", tok):
+                            continue
+                        if "." in tok or "%" in tok or "×10" in tok or len(tok.replace(",", "").lstrip("+-−")) >= 2:
+                            seen_n.add(tok)
+                            nums.append(tok)
+        else:
+            # Fallback to bounded verbatim_table_text (preserving ×10⁻⁴!) rather than raw caption window
+            window = tab.get("verbatim_table_text") or ""
+            if not window:
+                ptxt = page_text_map.get(pno, "")
+                anchor = cap[:36] if len(cap) >= 12 else disp
+                pos = ptxt.find(anchor) if ptxt else -1
+                window = ptxt[pos : pos + 1400] if pos >= 0 else ptxt[:1200]
+            for m_n in _SCI_NUM_RE.finditer(window):
+                tok = re.sub(r"\s+", "", m_n.group(1))
+                if tok in seen_n or re.match(r"^(?:19|20)\d{2}$", tok):
+                    continue
+                if "." in tok or "%" in tok or "×10" in tok or len(tok.replace(",", "").lstrip("+-−")) >= 3:
+                    seen_n.add(tok)
+                    nums.append(tok)
+                if len(nums) >= 24:
+                    break
         key_tables_checklist.append(
             {
                 "canonical_id": tab.get("canonical_id"),
@@ -1655,6 +2668,7 @@ def extract_paper(
                 "page": pno,
                 "caption": cap[:180],
                 "key_numbers": nums,
+                "has_parsed_table": bool(ptbl),
             }
         )
 
@@ -1686,8 +2700,13 @@ def extract_paper(
         "page_count": raw.get("page_count", len(pages)),
         "title": title,
         "abstract": abstract,
+        "authors": extracted_authors,
+        "venue_or_date": extracted_venue,
+        "limitation_snippets": limitation_snippets,
+        "extracted_equations": extracted_equations,
         "metadata": raw.get("metadata", {}),
         "sections": sections,
+        "result_sections": result_sections,
         "figures": raw.get("figures", []),
         "tables": raw.get("tables", []),
         "scanned_pages": raw.get("scanned_pages", []),

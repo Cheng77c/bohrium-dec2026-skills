@@ -5,16 +5,16 @@ Evidence-anchored academic presentation builder & starting-deck auditor/repairer
 ## Quickstart
 
 ```bash
-# Stage 1: Probe environment/case, extract PDF figures & verbatim snippets,
-#          write <=6 KB work/digest.md, pre-fill work/slide_plan.json skeleton,
-#          and save a valid checkpoint output/result.json.
+# Stage 1: Probe environment/case, extract PDF figures, exponent-preserving tables,
+#          and main result sections; write <=9.5 KB work/digest.md, zero-error
+#          work/slide_plan.json skeleton, and checkpoint output/result.json.
 python3 scripts/pipeline.py pre \
   --input-dir /input \
   --work-dir /app/work \
   --output-dir /app/output
 
-# (Read /app/work/digest.md and fill /app/work/slide_plan.json with action titles,
-#  concise bullets using verbatim Unicode units, evidence quotes, and speaker notes.)
+# (Read /app/work/digest.md and refine /app/work/slide_plan.json with action titles,
+#  complete main-section coverage, verbatim verified tables/exponents, and notes.)
 
 # Stage 2: Atomically build PPTX, render PDF + 100-DPI PNGs + contact_sheet.png,
 #          run strict validation, copy validation_report.json to output/,
@@ -24,13 +24,20 @@ python3 scripts/pipeline.py post \
   --output-dir /app/output \
   --dpi 100 \
   --strict
+
+# Stage 3: Generate actionable per-slide factual, binding, table & layout checklist
+#          at /app/work/review_todo.md; fix open items in slide_plan.json and re-run
+#          `pipeline.py post --strict` (up to 2 rounds while elapsed < 650s).
+python3 scripts/pipeline.py review \
+  --work-dir /app/work \
+  --output-dir /app/output
 ```
 
 ## Runtime Dependencies
 
 - **Required**: Python `>= 3.10`, `python-pptx`, `Pillow`, `numpy`, `lxml`.
 - **Recommended PDF extraction**: `PyMuPDF` (`fitz`, primary — enables 260-DPI vector/raster figure cropping, automatic `left`/`right` multi-panel splitting, key-results checklist extraction, and scanned-page detection); falls back automatically to `pdfplumber` → `pypdf` → `pdftotext`.
-- **Recommended rendering & audit**: LibreOffice (`soffice`, invoked with `SAL_USE_VCLPLUGIN=svp`), Poppler (`pdftoppm`, `pdffonts`), `pandoc` (optional — enables native PowerPoint OMML `<a14:m>` equations with math-formatted `<mc:Fallback>`). Render-driven PyMuPDF layout QA checks real rendered PDF text/table overlaps, out-of-bounds text, and `>= 14pt` readable font floors (`>= 12pt` on `Source:` line).
+- **Recommended rendering & audit**: LibreOffice (`soffice`, invoked with `SAL_USE_VCLPLUGIN=svp`), Poppler (`pdftoppm`, `pdffonts`), `pandoc` (optional — enables native PowerPoint OMML `<a14:m>` equations with math-formatted `<mc:Fallback>`). Render-driven PyMuPDF layout QA checks real rendered PDF text/table overlaps (`>1.0 pt`), tight spacing (`<4.0 pt`), out-of-bounds text, and unified `>= 14pt` readable font floors (including `Source:` provenance lines).
 - **Zero `cv2` requirement**: All raster figure cropping and pixel audits use pure `Pillow` + `numpy`.
 
 ## Known Limits & Honest Degradation
@@ -45,7 +52,7 @@ python3 scripts/pipeline.py post \
 - `SKILL.md` — One-screen 5-step execution checklist for agents.
 - `references/workflow_and_qa.md` — On-demand layout, QA, crop override (`--crop-override`), and fallback reference.
 - `schemas/` & `rules/` — JSON schemas (`slide_plan.schema.json`, `result_contract.schema.json`) and `presentation_rules.yaml`.
-- `scripts/pipeline.py` — Unified `pre` / `post` orchestrator wrapping `env_and_case.py`, `extract_paper.py`, `build_deck.py`, `render_and_record.py`, `check_deck.py`, and `assemble_result.py`.
+- `scripts/pipeline.py` — Unified `pre` / `post` / `review` orchestrator wrapping `env_and_case.py`, `extract_paper.py`, `build_deck.py`, `render_and_record.py`, `check_deck.py`, and `assemble_result.py`.
 - `examples/minimal_example.md` — Illustrative minimal input/output example.
 - `THIRD_PARTY_NOTICES.md` — Open-source inspirations and license notices.
 

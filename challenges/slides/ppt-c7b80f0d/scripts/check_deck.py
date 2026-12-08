@@ -38,6 +38,7 @@ from common import (
     get_runtime_paths,
     lexical_overlap_ratio,
     list_installed_fonts,
+    load_presentation_rules,
     normalize_ref_id,
     numeric_claim_in_source,
     parent_ref_id,
@@ -47,6 +48,16 @@ from common import (
     write_json,
 )
 
+_RULES = load_presentation_rules()
+_TYPO_RULES = _RULES.get("typography_and_layout") or {}
+_FIG_RULES = _RULES.get("figure_layout_geometry") or {}
+_NOTES_RULES = _RULES.get("speaker_notes") or {}
+
+MIN_READABLE_PT = float(_TYPO_RULES.get("min_body_font_pt", 14.0))
+MIN_EFFECTIVE_PPI = float(_FIG_RULES.get("min_effective_ppi", 120.0))
+MIN_FIGURE_AREA_RATIO = float(_FIG_RULES.get("min_figure_area_ratio", 0.08))
+MAX_NOTES_OVERLAP = float(_NOTES_RULES.get("max_lexical_overlap_ratio", 0.55))
+
 _PLACEHOLDER_LEAK_RE = re.compile(
     r"(?:\b(?:TODO\s*:|TBD|FIXME)\b|\bDRAFT\b|\(draft\)|lorem\s+ipsum|点击添加|Click\s+to\s+add|\[Placeholder|\[insert)",
 )
@@ -55,9 +66,10 @@ _RAW_MATH_SKIP_RE = re.compile(
     re.IGNORECASE,
 )
 _RAW_ASCII_MATH_RE = re.compile(
-    r"(?:[A-Za-zα-ωΑ-Ωϕϵϑϰϱ0-9\)\]][_^]\{[^}\n]{1,24}\})"
-    r"|(?:[A-Za-zα-ωΑ-Ωϕϵϑϰϱ0-9\)]\^(?:\([^)\n]{1,18}\)|[+-−]?\d+[A-Za-z]?|[+-−]|[A-Za-z]))"
-    r"|(?:(?<![A-Za-z0-9_/.])(?:[A-Za-zα-ωΑ-Ωϕϵϑϰϱ]{1,2}|pi|kappa|alpha|beta|gamma|delta|theta|sigma|lambda|omega|KL)_(?:[+-−]?\d+|[A-Za-z0-9α-ωΑ-Ωϕϵϑϰϱ]{1,6})(?![A-Za-z0-9_]))"
+    r"(?:[A-Za-zα-ωΑ-Ωϕϵϑϰϱℓ∞∇∂0-9\)\]][_^]\{[^}\n]{1,28}\})"
+    r"|(?:[A-Za-zα-ωΑ-Ωϕϵϑϰϱℓ∞∇∂0-9\)]\^(?:\([^)\n]{1,18}\)|[+-−]?\d+[A-Za-z]?|[+-−]?[A-Za-zℓ∞]|[+-−]))"
+    r"|(?:(?<![A-Za-z0-9_/.])(?:[A-Za-zα-ωΑ-Ωϕϵϑϰϱℓ]{1,2}|pi|kappa|alpha|beta|gamma|delta|theta|sigma|lambda|omega|KL)_(?:[+-−]?\d+|[A-Za-z0-9α-ωΑ-Ωϕϵϑϰϱℓ∞]{1,6})(?![A-Za-z0-9_]))"
+    r"|(?:(?<![A-Za-z0-9_/.])[A-Z][A-Za-z0-9]{1,8}_\d{1,3}(?![a-z0-9_]))"
 )
 
 
@@ -119,9 +131,9 @@ def _extract_pptx_fonts(pptx_path: Path) -> List[str]:
             for name in zf.namelist():
                 if not name.endswith(".xml"):
                     continue
-                if name.startswith("ppt/theme/"):
+                if name == "ppt/theme/theme1.xml":
                     xml_txt = zf.read(name).decode("utf-8", errors="ignore")
-                    # Active Latin/EA/CS theme fonts only (skip unused script fallback table)
+                    # Active Latin/EA/CS theme fonts only (skip unused script fallback table & secondary themes)
                     for m in re.finditer(r'<(?:a:)?(?:latin|ea|cs)\b[^>]*\btypeface="([^"]+)"', xml_txt):
                         tf = m.group(1).strip()
                         if tf and not tf.startswith("+"):
@@ -241,8 +253,8 @@ def _inspect_picture_ppi(shape: Any, w_in: float, h_in: float, slide_area_sq_in:
         "size_in": [round(w_in, 2), round(h_in, 2)],
         "effective_ppi": eff_ppi,
         "area_ratio": area_ratio,
-        "low_ppi_warning": (not is_tiny_logo) and (eff_ppi < 120.0),
-        "small_area_warning": (not is_tiny_logo) and (area_ratio < 0.08),
+        "low_ppi_warning": (not is_tiny_logo) and (eff_ppi < MIN_EFFECTIVE_PPI),
+        "small_area_warning": (not is_tiny_logo) and (area_ratio < MIN_FIGURE_AREA_RATIO),
     }
 
 
@@ -389,8 +401,44 @@ def check_deck(
     low_ppi_slides: List[int] = []
     small_image_slides: List[int] = []
     autofit_shrink_slides: List[int] = []
+    low_bullet_slides: List[int] = []
+    missing_visual_errors: List[str] = []
+    content_parity_errors: List[str] = []
+    exponent_stripped_errors: List[str] = []
+    stale_locator_errors: List[str] = []
+    binding_warnings: List[str] = []
+    truncated_caption_slides: List[int] = []
+    native_table_slide_nums: List[int] = []
+    figure_slide_nums: List[int] = []
     content_title_geoms: List[Dict[str, Any]] = []
     schematic_warnings: List[Dict[str, Any]] = []
+
+    # Pre-index scientific notation mantissas that ALWAYS carry ×10^E in the paper (catches stripped exponents like 8.65 instead of 8.65×10⁻⁴!)
+    sci_only_mantissas: Dict[str, str] = {}
+    if full_paper_text.strip():
+        sci_pat = re.compile(r"(\d+\.\d{2,})\s*(?:[×x·]\s*10(?:\s*\^?\s*[+-−]?\d+|[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻]+)|[eE][+-−]\d+)")
+        for sm in sci_pat.finditer(full_paper_text):
+            mant = sm.group(1)
+            full_tok = re.sub(r"\s+", "", sm.group(0))
+            if mant not in sci_only_mantissas:
+                bare_hits = 0
+                for bm in re.finditer(rf"(?<![\d.]){re.escape(mant)}(?![\d.])", full_paper_text):
+                    after = full_paper_text[bm.end() : bm.end() + 14]
+                    if not re.match(r"^\s*(?:[×x·]\s*10|[eE][+-−]\d)", after):
+                        bare_hits += 1
+                        break
+                if bare_hits == 0:
+                    sci_only_mantissas[mant] = full_tok
+
+    fig_by_cid = {f.get("canonical_id"): f for f in (evidence_index.get("figures") or []) if f.get("canonical_id")}
+    tab_by_cid = {t.get("canonical_id"): t for t in (evidence_index.get("tables") or []) if t.get("canonical_id")}
+    _STOP_BIND = {
+        "this", "that", "with", "from", "have", "were", "been", "into", "over", "under", "more", "than",
+        "shows", "show", "shown", "figure", "table", "model", "models", "results", "result", "paper",
+        "method", "using", "across", "between", "their", "these", "which", "where", "when",
+        "also", "both", "each", "only", "compared", "comparison", "baseline", "value", "values", "data",
+    }
+    _DANGLING_TRUNC_RE = re.compile(r"(?:\|\s*(?:Sec|pp|p|Fig|Eq|Tab)\.|\b(?:Sec|pp|vs|Fig|Eq)\.)\s*$", re.IGNORECASE)
 
     slide_area_sq_in = slide_w_in * slide_h_in
     source_locator_re = re.compile(r"\b(?:Source|Ref|Evidence|Fig\.?|Figure|Table|Sec\.?|Section|p\.\s*\d+|页|图\d+|表\d+|来源)", re.IGNORECASE)
@@ -411,6 +459,10 @@ def check_deck(
         slide_autofit_shrinks: List[Dict[str, Any]] = []
         slide_raw_math_tokens: List[str] = []
         out_of_bounds: List[str] = []
+        slide_pic_count = 0
+        slide_table_count = 0
+        body_para_count = 0
+        has_eq_card = False
 
         for sh in slide.shapes:
             l_in = sh.left / emu
@@ -441,9 +493,13 @@ def check_deck(
 
             # Image effective PPI & area check
             if sh.shape_type == 13:
+                if not (w_in < 0.7 and h_in < 0.7):
+                    slide_pic_count += 1
                 pm = _inspect_picture_ppi(sh, w_in, h_in, slide_area_sq_in)
                 if pm:
                     slide_pic_metrics.append(pm)
+            if sh.has_table:
+                slide_table_count += 1
 
             if sh.has_text_frame:
                 raw_txt = sh.text_frame.text.strip()
@@ -509,19 +565,23 @@ def check_deck(
                     if min_seen_pt is None or p_pt < min_seen_pt:
                         min_seen_pt = p_pt
 
-                if min_seen_pt is not None:
-                    # HARD FLOOR: ALL readable text (body, titles, captions, metric strips, equations) >= 14pt; ONLY Source/footer >= 12pt
-                    thresh = 11.8 if is_source_line else 13.8
+                if min_seen_pt is not None and not is_footer_ph:
+                    # HARD FLOOR: ALL non-master readable text (body, titles, tables, captions, metric strips, equations, Source:) >= 14pt!
+                    thresh = 13.8
                     if min_seen_pt < thresh:
                         slide_tiny_fonts.append(
                             {
                                 "shape": sh.name,
-                                "kind": "source_or_footer" if is_source_line else "readable_text",
+                                "kind": "source_line" if is_source_line else "readable_text",
                                 "min_font_pt": round(min_seen_pt, 1),
                                 "threshold_pt": thresh,
                                 "text_preview": raw_txt[:60],
                             }
                         )
+                if not is_title_sh and not is_footer_ph and not is_source_caption and sh.shape_type != 1:
+                    body_para_count += len(paras_spec)
+                elif sh.shape_type == 1 and not is_footer_ph:
+                    has_eq_card = True
 
                 if not is_footer_ph and paras_spec:
                     if w_in < 0.5 or h_in < 0.15:
@@ -708,7 +768,7 @@ def check_deck(
         overlap_ratio = lexical_overlap_ratio("\n".join(body_texts_for_notes_cmp), notes_txt) if notes_txt else 0.0
         if not notes_txt:
             missing_notes_slide_nums.append(idx)
-        elif overlap_ratio > 0.55:
+        elif overlap_ratio > MAX_NOTES_OVERLAP:
             high_overlap_notes_slides.append(idx)
 
         if slide_overflows or out_of_bounds:
@@ -763,13 +823,136 @@ def check_deck(
                 if ft_cid not in on_slide_cids and parent_ref_id(ft_cid) not in on_slide_cids:
                     slide_claim_ref_gaps.append(f"{ft_cid} cited in title/claim but missing on slide {idx}")
 
+        if slide_table_count > 0:
+            native_table_slide_nums.append(idx)
+        if slide_pic_count > 0:
+            figure_slide_nums.append(idx)
+
+        # Hard check: declared visual.kind=='figure'/'table' MUST actually render a picture/table in PPTX!
+        if ps is not None:
+            vis_p = ps.get("visual") or {}
+            sid_p = ps.get("slide_id", f"S{idx:02d}")
+            wants_fig = (vis_p.get("kind") == "figure") or bool(vis_p.get("fig_id") or ps.get("fig_id"))
+            wants_tbl = (vis_p.get("kind") == "table") or bool(vis_p.get("table_data") or vis_p.get("table") or ps.get("table") or ps.get("table_data"))
+            if wants_fig and slide_pic_count == 0:
+                missing_visual_errors.append(
+                    f"Slide {idx} ({sid_p}): declares figure visual ({vis_p.get('ref_id') or vis_p.get('fig_id') or 'unspecified'}) but PPTX has 0 pictures."
+                )
+            if wants_tbl and slide_table_count == 0:
+                missing_visual_errors.append(
+                    f"Slide {idx} ({sid_p}): declares table visual ({vis_p.get('ref_id') or 'unspecified'}) but PPTX has 0 tables."
+                )
+
+        # Hard check: Content parity between slide_plan.json and rendered PPTX (ZERO silent loss of right_column_bullets / equations / bullets!)
+        slide_all_norm = re.sub(r"[^a-z0-9]", "", (slide_all_text + "\n" + "\n".join(visible_texts)).lower())
+        notes_norm = re.sub(r"[^a-z0-9]", "", notes_txt.lower())
+        if ps is not None and not is_title_slide:
+            sid_p = ps.get("slide_id", f"S{idx:02d}")
+            rcb_list = [b.strip() for b in (ps.get("right_column_bullets") or []) if b and b.strip()]
+            dropped_rcb = 0
+            for rb in rcb_list:
+                rb_key = re.sub(r"[^a-z0-9]", "", rb.lower())[:22]
+                if len(rb_key) >= 8 and rb_key not in slide_all_norm:
+                    dropped_rcb += 1
+            if dropped_rcb > 0:
+                content_parity_errors.append(
+                    f"Slide {idx} ({sid_p}): {dropped_rcb}/{len(rcb_list)} right_column_bullets silently dropped from PPTX."
+                )
+            eq_list_p = ps.get("equations") or []
+            if eq_list_p:
+                missing_eqs = 0
+                for eq_p in eq_list_p[:3]:
+                    fb_k = re.sub(r"[^a-z0-9]", "", (eq_p.get("unicode_fallback") or eq_p.get("label") or "").lower())[:12]
+                    if len(fb_k) >= 3 and fb_k not in slide_all_norm:
+                        missing_eqs += 1
+                if missing_eqs > 0:
+                    content_parity_errors.append(
+                        f"Slide {idx} ({sid_p}): {missing_eqs}/{len(eq_list_p[:3])} planned equation(s) missing from PPTX."
+                    )
+            lb_list = [b.strip() for b in (ps.get("bullets") or []) if b and b.strip()]
+            silently_lost = 0
+            for lb in lb_list:
+                lb_key = re.sub(r"[^a-z0-9]", "", lb.lower())[:22]
+                if len(lb_key) >= 8 and (lb_key not in slide_all_norm) and (lb_key not in notes_norm):
+                    silently_lost += 1
+            if silently_lost > 0:
+                content_parity_errors.append(
+                    f"Slide {idx} ({sid_p}): {silently_lost}/{len(lb_list)} planned bullet(s) missing from both PPTX slide and speaker notes."
+                )
+
+        # Hard check: Scientific exponent stripping (e.g. "8.65" shown without "×10⁻⁴" when paper ONLY has 8.65×10⁻⁴!)
+        if sci_only_mantissas:
+            slide_vis_joined = "\n".join(visible_texts)
+            for mant, full_tok in sci_only_mantissas.items():
+                for sm_s in re.finditer(rf"(?<![\d.]){re.escape(mant)}(?![\d.])", slide_vis_joined):
+                    after_s = slide_vis_joined[sm_s.end() : sm_s.end() + 18]
+                    if not re.match(r"^\s*(?:[×x·]\s*10|[eE][+-−]\d|10[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻])", after_s):
+                        exponent_stripped_errors.append(
+                            f"Slide {idx}: scientific exponent stripped on '{mant}' (source paper reports '{full_tok}')."
+                        )
+                        break
+
+        # Check stale appendix evidence locators & figure/theorem binding consistency
+        slide_binding_issues: List[str] = []
+        if ps is not None and not is_title_slide:
+            sid_p = ps.get("slide_id", f"S{idx:02d}")
+            vis_p = ps.get("visual") or {}
+            vis_cid_b = normalize_ref_id(vis_p.get("ref_id") or "") or ""
+            slide_body_low = " ".join([ps.get("title") or "", ps.get("claim") or ""] + (ps.get("bullets") or []) + (ps.get("right_column_bullets") or [])).lower()
+            for ev_item in ps.get("evidence") or []:
+                ev_loc = f"{ev_item.get('ref_id') or ''} {ev_item.get('locator') or ''}"
+                for _, ev_cid in extract_ref_mentions(ev_loc):
+                    t_meta = tab_by_cid.get(ev_cid)
+                    f_meta = fig_by_cid.get(ev_cid)
+                    is_app = bool((t_meta and t_meta.get("is_appendix")) or (f_meta and f_meta.get("is_appendix")))
+                    if is_app and vis_cid_b and ev_cid != vis_cid_b and parent_ref_id(ev_cid) != vis_cid_b:
+                        if ev_cid.replace("_", " ") not in slide_body_low and (t_meta or f_meta).get("display_id", "").lower() not in slide_body_low:
+                            stale_locator_errors.append(
+                                f"Slide {idx} ({sid_p}): stale appendix locator '{ev_item.get('locator')}' does not match visual '{vis_p.get('ref_id')}' or slide body."
+                            )
+            if vis_p.get("kind") == "figure" and vis_cid_b in fig_by_cid:
+                f_meta = fig_by_cid[vis_cid_b]
+                m_texts = [m.get("text", "") if isinstance(m, dict) else str(m) for m in (f_meta.get("in_text_mentions") or [])]
+                fig_corpus = f"{f_meta.get('caption') or ''} {' '.join(m_texts)}".lower()
+                fig_toks = {w for w in re.findall(r"[a-z]{4,}", fig_corpus) if w not in _STOP_BIND}
+                sl_toks = {w for w in re.findall(r"[a-z]{4,}", slide_body_low) if w not in _STOP_BIND}
+                if len(fig_toks) >= 5 and len(sl_toks) >= 4 and len(fig_toks & sl_toks) == 0:
+                    msg_b = f"Slide {idx} ({sid_p}): bound figure {f_meta.get('display_id')} (p. {f_meta.get('page')}) shares 0 domain keywords with slide claim/bullets — verify figure binding!"
+                    slide_binding_issues.append(msg_b)
+                    binding_warnings.append(msg_b)
+            if full_paper_text.strip():
+                for th_m in re.finditer(r"\b(Theorem|Proposition|Lemma|Corollary)\s+([A-Z0-9]+(?:\.\d+)?)\b", " ".join(visible_texts)):
+                    th_str = f"{th_m.group(1)} {th_m.group(2)}"
+                    if not re.search(rf"\b{re.escape(th_m.group(1))}\s+{re.escape(th_m.group(2))}\b", full_paper_text, re.IGNORECASE):
+                        msg_t = f"Slide {idx} ({sid_p}): '{th_str}' not found verbatim in source PDF text."
+                        slide_binding_issues.append(msg_t)
+                        binding_warnings.append(msg_t)
+
+        # Truncated caption / Source lint
+        for vt in visible_texts:
+            vts = vt.strip()
+            if (vts.startswith("Source:") or re.match(r"^(?:\[Schematic\]\s*)?(?:Fig|Table)", vts, re.I)) and _DANGLING_TRUNC_RE.search(vts):
+                if idx not in truncated_caption_slides:
+                    truncated_caption_slides.append(idx)
+
+        # Low-bullet (over-evicted / thin slide) check on standard & figure content slides
+        visible_bullet_est = max(0, body_para_count - (1 if (ps and (ps.get("claim") or "").strip()) else 0))
+        is_full_figure_only = bool(ps and (ps.get("layout_hint") == "figure_focus"))
+        if not is_title_slide and slide_table_count == 0 and not is_full_figure_only:
+            if visible_bullet_est < 2 and not (has_eq_card and visible_bullet_est >= 1):
+                low_bullet_slides.append(idx)
+
         per_slide.append(
             {
                 "slide_number": idx,
                 "slide_id": ps.get("slide_id") if ps else f"S{idx:02d}",
                 "layout": slide.slide_layout.name,
                 "has_evidence": has_ev,
+                "picture_count": slide_pic_count,
+                "table_count": slide_table_count,
+                "visible_bullet_count": visible_bullet_est,
                 "figure_ref_mismatches": fig_mismatches,
+                "binding_issues": slide_binding_issues,
                 "numeric_claims_checked": len(num_claims),
                 "unverified_numbers": unverified_nums,
                 "ascii_unit_degradations": ascii_unit_degradations,
@@ -785,6 +968,7 @@ def check_deck(
                 "autofit_shrinks": slide_autofit_shrinks,
                 "notes_char_count": len(notes_txt),
                 "notes_overlap_ratio": overlap_ratio,
+                "_on_slide_text_only": slide_all_text,
                 "_all_text_and_notes": slide_all_text + "\n" + notes_txt,
             }
         )
@@ -821,41 +1005,128 @@ def check_deck(
 
     pdf_font_audit = (render_record or {}).get("pdf_font_and_tofu_audit")
     if not pdf_font_audit and pptx_path.with_suffix(".pdf").is_file():
-        pdf_font_audit = _audit_pdf_fonts_and_tofu(pptx_path.with_suffix(".pdf"), font_check.get("declared_fonts") or [])
+        pdf_font_audit = _audit_pdf_directly(pptx_path.with_suffix(".pdf"), font_check.get("declared_fonts") or [])
     pdf_font_audit = pdf_font_audit or {}
 
-    # Compute key_result_coverage across slides + speaker notes against evidence_index -> key_results_checklist
+    # Scan exported PDF page text for raw ASCII math too (eliminates any OMML/Fallback blind spots)
+    pdf_for_math = Path(render_record["pdf_path"]) if (render_record and render_record.get("pdf_path")) else pptx_path.with_suffix(".pdf")
+    if pdf_for_math.is_file():
+        try:
+            import fitz  # type: ignore
+
+            with fitz.open(str(pdf_for_math)) as doc:
+                for p_i, pg in enumerate(doc):
+                    if p_i < len(per_slide):
+                        ptxt = pg.get_text("text") or ""
+                        for mt in _find_raw_ascii_math(ptxt):
+                            if mt not in per_slide[p_i]["raw_ascii_math_tokens"]:
+                                per_slide[p_i]["raw_ascii_math_tokens"].append(mt)
+        except Exception:
+            pass
+
+    # Compute key_result_coverage BOTH strictly on-slide (visible text+tables) AND across slides+notes
+    deck_corpus_on_slide = "\n".join(s.pop("_on_slide_text_only", "") for s in per_slide)
     deck_corpus_all = "\n".join(s.pop("_all_text_and_notes", "") for s in per_slide)
     krc = evidence_index.get("key_results_checklist") or {}
     krc_tables = krc.get("tables") or []
     total_table_nums = 0
     covered_table_nums = 0
+    on_slide_covered_table_nums = 0
     per_table_cov: List[Dict[str, Any]] = []
     for kt in krc_tables:
         knums = kt.get("key_numbers") or []
         if not knums:
             continue
         cov_here = [kn for kn in knums if kn in deck_corpus_all or kn.rstrip("%") in deck_corpus_all]
+        cov_on_slide = [kn for kn in knums if kn in deck_corpus_on_slide or kn.rstrip("%") in deck_corpus_on_slide]
         total_table_nums += len(knums)
         covered_table_nums += len(cov_here)
+        on_slide_covered_table_nums += len(cov_on_slide)
         per_table_cov.append(
             {
                 "display_id": kt.get("display_id"),
+                "on_slide_covered": len(cov_on_slide),
                 "covered": len(cov_here),
                 "total": len(knums),
             }
         )
     all_claim_ref_gaps = [g for s in per_slide for g in (s.get("claim_ref_gaps") or [])]
+    on_slide_cov_ratio = round(on_slide_covered_table_nums / max(total_table_nums, 1), 3) if total_table_nums else None
     key_result_coverage = {
         "claim_ref_gaps": all_claim_ref_gaps,
         "claim_ref_gaps_count": len(all_claim_ref_gaps),
+        "on_slide_table_numbers_covered": on_slide_covered_table_nums,
+        "on_slide_table_coverage_ratio": on_slide_cov_ratio,
         "main_table_numbers_covered": covered_table_nums,
         "main_table_numbers_total": total_table_nums,
         "main_table_coverage_ratio": round(covered_table_nums / max(total_table_nums, 1), 3) if total_table_nums else None,
         "per_table": per_table_cov,
     }
 
-    # Aggregate raw ASCII math, min image PPI, rendered overlaps & rendered <14pt elements
+    # Compute main result/experiment section coverage from evidence_index['result_sections']
+    result_sections = evidence_index.get("result_sections") or []
+    core_sections = [rs for rs in result_sections if rs.get("role") == "core_section"]
+    deck_low_slide = deck_corpus_on_slide.lower()
+    cited_pages_all: set = set()
+    for sl_p in plan_slides:
+        for ev_p in sl_p.get("evidence") or []:
+            if ev_p.get("page"):
+                try:
+                    cited_pages_all.add(int(ev_p["page"]))
+                except Exception:
+                    pass
+    covered_sections: List[Dict[str, Any]] = []
+    uncovered_sections: List[Dict[str, Any]] = []
+    for cs in core_sections:
+        hdg = cs.get("heading") or ""
+        hdg_clean = re.sub(r"^(?:[1-9]\d?(?:\.[1-9]\d?)?\.?|[IVX]{1,4}\.)\s*", "", hdg).strip().lower()
+        h_toks = [w for w in re.findall(r"[a-z]{4,}", hdg_clean) if w not in _STOP_BIND]
+        s_figs = [f.lower() for f in (cs.get("figures") or [])]
+        s_tabs = [t.lower() for t in (cs.get("tables") or [])]
+        hit_fig_tab = any(ft in deck_low_slide for ft in (s_figs + s_tabs))
+        hit_toks = sum(1 for w in h_toks if w in deck_low_slide)
+        tok_need = 1 if len(h_toks) <= 2 else 2
+        hit_page_and_tok = any(p in cited_pages_all for p in range(int(cs.get("start_page") or 0), int(cs.get("end_page") or 0) + 1)) and (hit_toks >= 1 or not h_toks)
+        is_cov = hit_fig_tab or (h_toks and hit_toks >= tok_need) or hit_page_and_tok
+        entry_s = {
+            "section_id": cs.get("section_id"),
+            "heading": hdg,
+            "pages": [cs.get("start_page"), cs.get("end_page")],
+            "figures": cs.get("figures") or [],
+            "tables": cs.get("tables") or [],
+            "key_sentence": cs.get("key_sentence") or "",
+        }
+        if is_cov:
+            covered_sections.append(entry_s)
+        else:
+            uncovered_sections.append(entry_s)
+    section_cov_ratio = round(len(covered_sections) / max(len(core_sections), 1), 3) if core_sections else None
+    section_coverage = {
+        "core_sections_total": len(core_sections),
+        "covered_count": len(covered_sections),
+        "uncovered_count": len(uncovered_sections),
+        "section_coverage_ratio": section_cov_ratio,
+        "covered_sections": covered_sections,
+        "uncovered_sections": uncovered_sections,
+    }
+
+    # Layout diversity & native table presence audit
+    content_slide_records = [s for s in per_slide if s["slide_number"] > 1]
+    content_layout_kinds = {
+        f"{s['layout']}|pic={int(s['picture_count'] > 0)}|tbl={int(s['table_count'] > 0)}"
+        for s in content_slide_records
+    }
+    has_paper_tables = bool(evidence_index.get("tables"))
+    layout_diversity = {
+        "content_slide_count": len(content_slide_records),
+        "unique_content_layouts": len(content_layout_kinds),
+        "native_table_slide_count": len(native_table_slide_nums),
+        "native_table_slides": native_table_slide_nums,
+        "figure_slide_count": len(figure_slide_nums),
+        "paper_has_tables": has_paper_tables,
+    }
+
+    # Aggregate raw ASCII math, min image PPI, rendered overlaps, tight spacing & rendered <14pt elements
     raw_math_slides = [s["slide_number"] for s in per_slide if s.get("raw_ascii_math_tokens")]
     total_raw_math_tokens = sum(len(s.get("raw_ascii_math_tokens") or []) for s in per_slide)
     all_ppis = [
@@ -868,11 +1139,13 @@ def check_deck(
 
     rendered_overlap_slides = rendered_pdf_layout_audit.get("overlap_slides") or []
     rendered_overlap_count = int(rendered_pdf_layout_audit.get("total_overlaps") or 0)
+    rendered_tight_spacing_slides = rendered_pdf_layout_audit.get("tight_spacing_slides") or []
+    rendered_tight_gaps_count = int(rendered_pdf_layout_audit.get("total_tight_gaps") or 0)
     rendered_oob_slides = rendered_pdf_layout_audit.get("oob_slides") or []
     rendered_sub_font_slides = rendered_pdf_layout_audit.get("sub_threshold_font_slides") or []
     rendered_sub_14pt_elements = int(rendered_pdf_layout_audit.get("total_sub_threshold_elements") or 0)
 
-    # Check unexpected Arial/Calibri font leak inside actual slide XML (ppt/slides/slide*.xml), not untouched template master/theme defaults
+    # Check unexpected Arial/Calibri or hardcoded Linux fallback (e.g. Carlito) overrides in slide XML when template declares another theme font
     tmpl_fonts = [f.lower() for f in ((template_profile or {}).get("theme_fonts") or []) if f]
     slide_xml_fonts: set = set()
     try:
@@ -887,23 +1160,47 @@ def check_deck(
     except Exception:
         pass
     arial_calibri_leaks: List[str] = []
-    if tmpl_fonts and not any(tf in ("arial", "calibri") for tf in tmpl_fonts):
-        for bad_f in ("arial", "calibri"):
-            if bad_f in slide_xml_fonts:
-                arial_calibri_leaks.append(bad_f)
+    explicit_fallback_overrides: List[str] = []
+    if tmpl_fonts:
+        if not any(tf in ("arial", "calibri") for tf in tmpl_fonts):
+            for bad_f in ("arial", "calibri"):
+                if bad_f in slide_xml_fonts:
+                    arial_calibri_leaks.append(bad_f)
+        for fb_f in ("carlito", "caladea", "liberation sans", "liberation serif"):
+            if fb_f in slide_xml_fonts and fb_f not in tmpl_fonts:
+                explicit_fallback_overrides.append(fb_f)
 
     bottom_ws_slides = rendered_pixel_audit.get("bottom_whitespace_warning_slides") or []
     border_clip_slides = rendered_pixel_audit.get("border_clip_warning_slides") or []
     pdf_tofu_count = int(pdf_font_audit.get("tofu_or_replacement_glyph_count") or 0)
     pdf_unembedded = pdf_font_audit.get("unembedded_fonts") or []
 
+    if missing_visual_errors:
+        errors.extend(missing_visual_errors)
+    if content_parity_errors:
+        errors.extend(content_parity_errors)
+    if exponent_stripped_errors:
+        errors.extend(exponent_stripped_errors)
+    if stale_locator_errors:
+        errors.extend(stale_locator_errors)
+    if binding_warnings:
+        warnings.extend(binding_warnings[:6])
+    if truncated_caption_slides:
+        warnings.append(f"Dangling/truncated caption or Source: abbreviation detected on slides: {truncated_caption_slides}.")
+    if uncovered_sections:
+        unc_names = [u["heading"] for u in uncovered_sections[:5]]
+        warnings.append(f"Uncovered core paper section(s) ({len(uncovered_sections)}/{len(core_sections)}): {unc_names}.")
     if total_fig_mismatches > 0:
         errors.append(f"{total_fig_mismatches} figure/table reference(s) do not exist in evidence_index.json.")
     if no_evidence_slide_nums:
         errors.append(f"Slides missing evidence locators: {no_evidence_slide_nums}.")
     if rendered_overlap_slides:
         errors.append(
-            f"Render-driven PDF audit detected {rendered_overlap_count} real text/table overlap(s) (>60 sq pt) on slide(s): {rendered_overlap_slides}."
+            f"Render-driven PDF audit detected {rendered_overlap_count} real text/table overlap(s) (>1pt / >20 sq pt) on slide(s): {rendered_overlap_slides}."
+        )
+    if rendered_tight_spacing_slides:
+        warnings.append(
+            f"Render-driven PDF audit detected {rendered_tight_gaps_count} tight vertical gap(s) (<4pt) on slide(s): {rendered_tight_spacing_slides}."
         )
     if rendered_oob_slides:
         errors.append(f"Render-driven PDF audit detected out-of-bounds text on slide(s): {rendered_oob_slides}.")
@@ -912,15 +1209,27 @@ def check_deck(
     if total_unverified_nums > 0:
         warnings.append(f"{total_unverified_nums} number+unit claim(s) could not be matched verbatim in paper text; verify manually.")
     if tiny_font_slide_nums:
-        warnings.append(f"Below-threshold PPTX font sizes (<14pt readable / <12pt source) detected on slides: {tiny_font_slide_nums}.")
+        warnings.append(f"Below-threshold PPTX font sizes (<14pt) detected on slides: {tiny_font_slide_nums}.")
     if rendered_sub_font_slides:
         warnings.append(f"Render-driven PDF audit detected {rendered_sub_14pt_elements} sub-14pt readable element(s) on slide(s): {rendered_sub_font_slides}.")
     if raw_math_slides:
         warnings.append(f"Residual raw ASCII math tokens (_ / ^) detected ({total_raw_math_tokens} tokens) on slides: {raw_math_slides}.")
+    if low_bullet_slides:
+        warnings.append(f"Thin/over-evicted content slides (<2 visible bullets) detected on slides: {low_bullet_slides}.")
+    if on_slide_cov_ratio is not None and on_slide_cov_ratio < 0.80:
+        warnings.append(
+            f"On-slide main-table key-result coverage is {on_slide_cov_ratio:.1%} (<80% target; slides+notes={key_result_coverage['main_table_coverage_ratio']}); keep primary numbers visible on slides rather than only in notes."
+        )
+    if has_paper_tables and len(native_table_slide_nums) == 0:
+        warnings.append("Paper contains data table(s) but deck rendered 0 native editable tables; consider rendering at least one key result table natively.")
+    if len(content_slide_records) >= 4 and len(content_layout_kinds) <= 1:
+        warnings.append("All content slides repeat an identical layout/visual structure; vary layouts by content type (figure, native table, two-column, equations).")
     if all_claim_ref_gaps:
         warnings.append(f"Claim-reference consistency gaps ({len(all_claim_ref_gaps)}): {all_claim_ref_gaps[:5]}.")
     if arial_calibri_leaks:
         warnings.append(f"Unexpected generic font leak(s) {arial_calibri_leaks} detected inside non-Arial/Calibri template.")
+    if explicit_fallback_overrides:
+        warnings.append(f"Explicit host fallback font(s) {explicit_fallback_overrides} hardcoded on slide runs instead of inheriting template theme fonts.")
     if overlap_shape_slides:
         large_ov_slides = [
             s["slide_number"]
@@ -983,7 +1292,20 @@ def check_deck(
         "rendered_sub_14pt_elements": rendered_sub_14pt_elements,
         "rendered_overlap_count": rendered_overlap_count,
         "rendered_overlap_slides": len(rendered_overlap_slides),
+        "rendered_tight_spacing_count": rendered_tight_gaps_count,
+        "rendered_tight_spacing_slides": len(rendered_tight_spacing_slides),
         "rendered_oob_slides": len(rendered_oob_slides),
+        "missing_visual_errors_count": len(missing_visual_errors),
+        "content_parity_errors_count": len(content_parity_errors),
+        "exponent_stripped_errors_count": len(exponent_stripped_errors),
+        "stale_locator_errors_count": len(stale_locator_errors),
+        "binding_warnings_count": len(binding_warnings),
+        "truncated_caption_slides": len(truncated_caption_slides),
+        "section_coverage_ratio": section_cov_ratio,
+        "uncovered_sections_count": len(uncovered_sections),
+        "low_bullet_slides": len(low_bullet_slides),
+        "native_table_slides": len(native_table_slide_nums),
+        "unique_content_layouts": len(content_layout_kinds),
         "shape_overlap_slides": len(overlap_shape_slides),
         "placeholder_leak_slides": len(placeholder_leak_slides),
         "low_ppi_slides": len(low_ppi_slides),
@@ -996,7 +1318,9 @@ def check_deck(
         "pdf_tofu_glyphs": pdf_tofu_count,
         "pdf_unembedded_fonts": len(pdf_unembedded),
         "arial_calibri_leaks": arial_calibri_leaks,
+        "explicit_fallback_font_overrides": explicit_fallback_overrides,
         "claim_ref_gaps_count": len(all_claim_ref_gaps),
+        "on_slide_table_coverage_ratio": on_slide_cov_ratio,
         "main_table_coverage_ratio": key_result_coverage["main_table_coverage_ratio"],
         "missing_notes_slides": len(missing_notes_slide_nums),
         "high_overlap_notes_slides": len(high_overlap_notes_slides),
@@ -1012,12 +1336,17 @@ def check_deck(
         "pptx_path": str(pptx_path),
         "summary": summary,
         "template_preservation": template_check,
+        "layout_diversity": layout_diversity,
         "title_alignment_check": title_drift_details,
         "font_check": font_check,
         "rendered_pixel_audit": rendered_pixel_audit,
         "rendered_pdf_layout_audit": rendered_pdf_layout_audit,
         "pdf_font_and_tofu_audit": pdf_font_audit,
         "key_result_coverage": key_result_coverage,
+        "section_coverage": section_coverage,
+        "content_parity_errors": content_parity_errors,
+        "exponent_stripped_errors": exponent_stripped_errors,
+        "binding_warnings": binding_warnings,
         "schematic_warnings": schematic_warnings,
         "schema_errors": schema_errors,
         "errors": errors,

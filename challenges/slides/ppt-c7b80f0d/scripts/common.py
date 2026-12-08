@@ -23,6 +23,55 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BUDGET_SECONDS = 900
 
+DEFAULT_PRESENTATION_RULES: Dict[str, Any] = {
+    "min_body_font_pt": 14.0,
+    "min_table_font_pt": 14.0,
+    "min_caption_font_pt": 14.0,
+    "min_source_font_pt": 14.0,
+    "min_title_font_pt": 20.0,
+    "min_text_vertical_gap_pt": 4.0,
+    "wide_figure_ar": 1.65,
+    "min_image_ppi": 120.0,
+    "max_notes_overlap_ratio": 0.55,
+    "budget_seconds": 900,
+    "polish_stop_seconds": 650,
+    "max_polish_rounds": 2,
+}
+
+
+def load_presentation_rules(rules_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Load rules/presentation_rules.yaml (PyYAML if available, else stdlib fallback) merged with safe defaults."""
+    rules = dict(DEFAULT_PRESENTATION_RULES)
+    env_p = os.environ.get("SKILL_RULES_PATH")
+    target = rules_path or (Path(env_p) if env_p else (SKILL_ROOT / "rules" / "presentation_rules.yaml"))
+    if not target.is_file():
+        return rules
+    raw_txt = target.read_text(encoding="utf-8", errors="ignore")
+    parsed: Dict[str, Any] = {}
+    try:
+        import yaml  # type: ignore
+
+        obj = yaml.safe_load(raw_txt)
+        if isinstance(obj, dict):
+            # Flatten 1-2 nested dict levels for direct key lookup
+            for k, v in obj.items():
+                if isinstance(v, dict):
+                    for sk, sv in v.items():
+                        parsed[sk] = sv
+                else:
+                    parsed[k] = v
+    except Exception:
+        # Lightweight stdlib scalar parser for key: numeric/string lines
+        for ln in raw_txt.splitlines():
+            m = re.match(r"^\s*([a-zA-Z0-9_]+)\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(?:#.*)?$", ln)
+            if m:
+                val_s = m.group(2)
+                parsed[m.group(1)] = float(val_s) if "." in val_s else int(val_s)
+    for k, default_v in DEFAULT_PRESENTATION_RULES.items():
+        if k in parsed and isinstance(parsed[k], (int, float)):
+            rules[k] = type(default_v)(parsed[k])
+    return rules
+
 
 def get_runtime_paths(
     input_dir: Optional[str] = None,

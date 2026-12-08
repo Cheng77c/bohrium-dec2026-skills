@@ -24,12 +24,19 @@ from typing import Any, Dict, List, Optional
 from common import (
     emit_budget_heartbeat,
     get_runtime_paths,
+    load_presentation_rules,
     read_json,
     run_cmd,
     sha256_file,
     utc_now_iso,
     write_json,
 )
+
+_RULES = load_presentation_rules()
+_TYPO_RULES = _RULES.get("typography_and_layout") or {}
+_MIN_BODY_PT_RULE = float(_TYPO_RULES.get("min_body_font_pt", 14.0)) - 0.2
+_MIN_SOURCE_PT_RULE = float(_TYPO_RULES.get("min_source_font_pt", 14.0)) - 0.2
+_MIN_GAP_PT_RULE = float(_TYPO_RULES.get("min_text_vertical_gap_pt", 4.0))
 
 
 def _count_pdf_pages(pdf_path: Path) -> Optional[int]:
@@ -314,6 +321,8 @@ def _audit_pdf_fonts_and_tofu(pdf_path: Path, pptx_declared_fonts: Optional[List
         import fitz  # type: ignore
 
         tofu_re = re.compile(r"[\ufffd\u25a1\u25af]")
+        # GentiumBookBasic-Bold includes ≤≥≠≈ but lacks Greek letters & arrows in LibreOffice
+        greek_arrow_re = re.compile(r"[α-ωΑ-Ω←→↔]")
         cjk_re = re.compile(r"[\u4e00-\u9fff]")
         total_tofu = 0
         total_cjk = 0
@@ -322,6 +331,18 @@ def _audit_pdf_fonts_and_tofu(pdf_path: Path, pptx_declared_fonts: Optional[List
             for idx, page in enumerate(doc, start=1):
                 txt = page.get_text("text") or ""
                 hits = len(tofu_re.findall(txt))
+                # Also catch GentiumBookBasic-Bold rendering Greek/arrow glyphs (known LibreOffice tofu bug)
+                try:
+                    pdict = page.get_text("dict") or {}
+                    for blk in pdict.get("blocks", []):
+                        for ln in blk.get("lines", []):
+                            for sp in ln.get("spans", []):
+                                fnt = (sp.get("font") or "").lower()
+                                stx = sp.get("text") or ""
+                                if "gentiumbookbasic-bold" in fnt and greek_arrow_re.search(stx):
+                                    hits += len(greek_arrow_re.findall(stx))
+                except Exception:
+                    pass
                 if hits > 0:
                     total_tofu += hits
                     tofu_pages.append(idx)
@@ -337,15 +358,17 @@ def _audit_pdf_fonts_and_tofu(pdf_path: Path, pptx_declared_fonts: Optional[List
 
 def _audit_rendered_pdf_layout(
     pdf_path: Path,
-    min_body_pt: float = 13.8,
-    min_source_pt: float = 11.8,
+    min_body_pt: float = _MIN_BODY_PT_RULE,
+    min_source_pt: float = _MIN_SOURCE_PT_RULE,
 ) -> Dict[str, Any]:
-    """Render-driven PyMuPDF layout audit on exported PDF: real text overlaps, table-expansion collisions, OOB, and <14pt spans."""
+    """Render-driven PyMuPDF layout audit on exported PDF: real text overlaps (>1pt), tight spacing (<4pt), table collisions, OOB, and <14pt spans."""
     empty_res: Dict[str, Any] = {
         "available": False,
         "per_slide": [],
         "overlap_slides": [],
         "total_overlaps": 0,
+        "tight_spacing_slides": [],
+        "total_tight_gaps": 0,
         "oob_slides": [],
         "sub_threshold_font_slides": [],
         "total_sub_threshold_elements": 0,
@@ -359,9 +382,11 @@ def _audit_rendered_pdf_layout(
 
     per_slide: List[Dict[str, Any]] = []
     overlap_slides: List[int] = []
+    tight_spacing_slides: List[int] = []
     oob_slides: List[int] = []
     sub_font_slides: List[int] = []
     total_overlaps = 0
+    total_tight_gaps = 0
     total_sub_elements = 0
 
     try:
@@ -454,8 +479,12 @@ def _audit_rendered_pdf_layout(
                         continue
                     full_txt = " ".join(b_texts).strip()
 
-                    # Skip static template slide-master footer banners pinned to the extreme bottom edge (y0 > 94.5% of page height)
-                    is_master_footer = y0 > ph * 0.942 and (y1 - y0) < 26.0 and not full_txt.startswith("Source:")
+                    # Skip static template slide-master footer banners & master slide-number placeholders pinned near the bottom edge
+                    is_template_slide_num = bool(re.match(r"^\d+$", full_txt)) and y0 > ph * 0.88 and (y1 - y0) < 26.0
+                    is_master_footer = (
+                        (y0 > ph * 0.942 and (y1 - y0) < 26.0 and not full_txt.startswith("Source:"))
+                        or is_template_slide_num
+                    )
                     # Classify Source line / slide number vs readable content (body, table, caption, metric strip, equation)
                     is_source_or_footer = (
                         full_txt.startswith("Source:")
@@ -466,11 +495,13 @@ def _audit_rendered_pdf_layout(
 
                     # Second pass: inspect span font sizes (ignoring native sub/superscript sibling spans!)
                     block_min_real_pt: Optional[float] = None
+                    block_max_real_pt: float = 0.0
                     for ln in lines:
                         spans = [sp for sp in (ln.get("spans") or []) if (sp.get("text") or "").strip()]
                         if not spans:
                             continue
                         line_max_pt = max(float(sp.get("size") or 0.0) for sp in spans)
+                        block_max_real_pt = max(block_max_real_pt, line_max_pt)
                         for sp in spans:
                             stxt = (sp.get("text") or "").strip()
                             sz = float(sp.get("size") or 0.0)
@@ -487,12 +518,12 @@ def _audit_rendered_pdf_layout(
                             if block_min_real_pt is None or sz < block_min_real_pt:
                                 block_min_real_pt = sz
 
-                    # Skip standalone wrapped native subscript/superscript fragment blocks (<=4 chars, e.g. '29' from OA^{3+}_{29})
+                    # Skip standalone wrapped native subscript/superscript fragment blocks (<=6 chars, e.g. '29' or '1→i')
                     is_wrapped_script_frag = (
                         block_min_real_pt is not None
-                        and 7.5 <= block_min_real_pt <= 11.5
-                        and len(full_txt) <= 4
-                        and (x1 - x0) < 28.0
+                        and 7.0 <= block_min_real_pt <= 11.8
+                        and len(full_txt) <= 6
+                        and (x1 - x0) < 42.0
                         and y0 < ph * 0.88
                     )
                     if not is_master_footer and not is_wrapped_script_frag and block_min_real_pt is not None and block_min_real_pt < floor_pt:
@@ -531,63 +562,100 @@ def _audit_rendered_pdf_layout(
                             "text": full_txt,
                             "in_table_idx": in_table_idx,
                             "is_source_or_footer": is_source_or_footer,
+                            "is_master_footer": is_master_footer,
+                            "max_pt": round(block_max_real_pt, 1),
                         }
                     )
 
-                # 3. Detect real rendered overlaps (line-level between distinct blocks AND non-table text vs table regions)
+                # 3. Detect real rendered overlaps (>1.0pt vertical line collision) AND tight inter-element vertical spacing (<4.0pt)
                 overlaps_here: List[Dict[str, Any]] = []
+                tight_gaps_here: List[Dict[str, Any]] = []
                 for i in range(len(blocks_info)):
                     bi = blocks_info[i]
                     for j in range(i + 1, len(blocks_info)):
                         bj = blocks_info[j]
-                        # Quick block-level filter
                         ax0, ay0, ax1, ay1 = bi["bbox"]
                         bx0, by0, bx1, by1 = bj["bbox"]
                         ix = max(0.0, min(ax1, bx1) - max(ax0, bx0))
                         iy = max(0.0, min(ay1, by1) - max(ay0, by0))
-                        if ix * iy <= 60.0 or iy <= 4.0 or ix <= 8.0:
-                            continue
-                        # Verify actual line-to-line ink collision (eliminates empty-corner bbox false positives)
-                        max_line_ov = 0.0
-                        for lx0a, ly0a, lx1a, ly1a, _ in bi["lines"]:
-                            for lx0b, ly0b, lx1b, ly1b, _ in bj["lines"]:
-                                lix = max(0.0, min(lx1a, lx1b) - max(lx0a, lx0b))
-                                liy = max(0.0, min(ly1a, ly1b) - max(ly0a, ly0b))
-                                if liy > 3.5 and lix > 6.0:
-                                    max_line_ov = max(max_line_ov, lix * liy)
-                        if max_line_ov > 60.0:
-                            overlaps_here.append(
-                                {
-                                    "kind": "text_text_overlap",
-                                    "overlap_sq_pt": round(max_line_ov, 1),
-                                    "text_a": bi["text"][:60],
-                                    "text_b": bj["text"][:60],
-                                }
+                        if ix > 6.0 and iy > 1.0 and ix * iy > 20.0:
+                            # Verify actual line-to-line ink collision (>1.0pt vertical, >6.0pt horizontal, >20 sq pt)
+                            max_line_ov = 0.0
+                            max_liy = 0.0
+                            for lx0a, ly0a, lx1a, ly1a, _ in bi["lines"]:
+                                for lx0b, ly0b, lx1b, ly1b, _ in bj["lines"]:
+                                    lix = max(0.0, min(lx1a, lx1b) - max(lx0a, lx0b))
+                                    liy = max(0.0, min(ly1a, ly1b) - max(ly0a, ly0b))
+                                    if liy > 1.0 and lix > 6.0 and (lix * liy) > 20.0:
+                                        max_line_ov = max(max_line_ov, lix * liy)
+                                        max_liy = max(max_liy, liy)
+                            if max_line_ov > 20.0:
+                                overlaps_here.append(
+                                    {
+                                        "kind": "text_text_overlap",
+                                        "overlap_sq_pt": round(max_line_ov, 1),
+                                        "vertical_overlap_pt": round(max_liy, 1),
+                                        "text_a": bi["text"][:60],
+                                        "text_b": bj["text"][:60],
+                                    }
+                                )
+                                continue
+                        # Tight spacing warning (<4.0pt vertical gap) between distinct layout zones (Source/footer, table vs non-table, title vs body)
+                        if ix > 12.0 and iy <= 1.0 and not (bi["is_master_footer"] or bj["is_master_footer"]):
+                            v_gap = max(by0 - ay1, ay0 - by1)
+                            distinct_zones = (
+                                (bi["is_source_or_footer"] != bj["is_source_or_footer"])
+                                or (bi["in_table_idx"] != bj["in_table_idx"])
+                                or (abs(bi["max_pt"] - bj["max_pt"]) >= 4.0)
                             )
+                            if distinct_zones and 0.0 <= v_gap < 4.0:
+                                tight_gaps_here.append(
+                                    {
+                                        "kind": "tight_vertical_gap",
+                                        "gap_pt": round(v_gap, 1),
+                                        "text_a": bi["text"][:60],
+                                        "text_b": bj["text"][:60],
+                                    }
+                                )
 
-                # Check non-table text blocks colliding with LibreOffice-expanded table region boundaries
+                # Check non-table text blocks colliding with or crowding LibreOffice-expanded table region boundaries
                 for bi in blocks_info:
-                    if bi["in_table_idx"] is not None:
+                    if bi["in_table_idx"] is not None or bi["is_master_footer"]:
                         continue
                     ax0, ay0, ax1, ay1 = bi["bbox"]
                     for ti, (tx0, ty0, tx1, ty1) in enumerate(table_regions):
                         ix = max(0.0, min(ax1, tx1) - max(ax0, tx0))
                         iy = max(0.0, min(ay1, ty1) - max(ay0, ty0))
-                        if ix * iy > 60.0 and iy > 4.0 and ix > 12.0:
+                        if ix * iy > 20.0 and iy > 1.0 and ix > 12.0:
                             overlaps_here.append(
                                 {
                                     "kind": "text_collides_with_table",
                                     "overlap_sq_pt": round(ix * iy, 1),
+                                    "vertical_overlap_pt": round(iy, 1),
                                     "table_index": ti,
                                     "text": bi["text"][:70],
                                     "text_bbox": [round(ax0, 1), round(ay0, 1), round(ax1, 1), round(ay1, 1)],
                                     "table_bbox": [round(tx0, 1), round(ty0, 1), round(tx1, 1), round(ty1, 1)],
                                 }
                             )
+                        elif ix > 12.0 and iy <= 1.0:
+                            v_gap = max(ty0 - ay1, ay0 - ty1)
+                            if 0.0 <= v_gap < 4.0:
+                                tight_gaps_here.append(
+                                    {
+                                        "kind": "tight_table_gap",
+                                        "gap_pt": round(v_gap, 1),
+                                        "table_index": ti,
+                                        "text": bi["text"][:70],
+                                    }
+                                )
 
                 if overlaps_here:
                     overlap_slides.append(p_idx)
                     total_overlaps += len(overlaps_here)
+                if tight_gaps_here:
+                    tight_spacing_slides.append(p_idx)
+                    total_tight_gaps += len(tight_gaps_here)
                 if oob_here:
                     oob_slides.append(p_idx)
                 if sub_fonts_here:
@@ -599,6 +667,7 @@ def _audit_rendered_pdf_layout(
                         "slide_number": p_idx,
                         "table_regions_count": len(table_regions),
                         "rendered_overlaps": overlaps_here,
+                        "tight_spacing_warnings": tight_gaps_here,
                         "out_of_bounds_blocks": oob_here,
                         "sub_threshold_font_elements": sub_fonts_here,
                     }
@@ -611,6 +680,8 @@ def _audit_rendered_pdf_layout(
         "per_slide": per_slide,
         "overlap_slides": overlap_slides,
         "total_overlaps": total_overlaps,
+        "tight_spacing_slides": tight_spacing_slides,
+        "total_tight_gaps": total_tight_gaps,
         "oob_slides": oob_slides,
         "sub_threshold_font_slides": sub_font_slides,
         "total_sub_threshold_elements": total_sub_elements,
@@ -627,9 +698,31 @@ def render_and_record(
     env_caps = read_json(work_dir / "env_capabilities.json") if (work_dir / "env_capabilities.json").is_file() else {}
     build_report = read_json(work_dir / "build_report.json") if (work_dir / "build_report.json").is_file() else {}
     val_report = read_json(work_dir / "validation_report.json") if (work_dir / "validation_report.json").is_file() else {}
+    ev_index = read_json(work_dir / "evidence_index.json") if (work_dir / "evidence_index.json").is_file() else {}
+
+    input_hashes: Dict[str, Any] = {}
+    if ev_index.get("source_pdf"):
+        sp_p = Path(ev_index["source_pdf"])
+        input_hashes["source_pdf"] = {
+            "path": str(sp_p),
+            "sha256": ev_index.get("source_sha256") or (sha256_file(sp_p) if sp_p.is_file() else None),
+        }
+    if build_report.get("template_used"):
+        tp_p = Path(build_report["template_used"])
+        input_hashes["template"] = {
+            "path": str(tp_p),
+            "sha256": sha256_file(tp_p) if tp_p.is_file() else None,
+        }
+    if build_report.get("starting_deck_used"):
+        sd_p = Path(build_report["starting_deck_used"])
+        input_hashes["starting_deck"] = {
+            "path": str(sd_p),
+            "sha256": sha256_file(sd_p) if sd_p.is_file() else None,
+        }
 
     record: Dict[str, Any] = {
         "rendered_at": utc_now_iso(),
+        "input_hashes": input_hashes,
         "pptx_path": str(pptx_path) if pptx_path else None,
         "pptx_sha256": sha256_file(pptx_path) if pptx_path and pptx_path.is_file() else None,
         "render_status": "unavailable",
@@ -639,7 +732,9 @@ def render_and_record(
         "pptx_slide_count": build_report.get("slide_count"),
         "png_dir": None,
         "png_paths": [],
+        "png_sha256s": {},
         "contact_sheet_path": None,
+        "contact_sheet_sha256": None,
         "page_count_matches_slides": None,
         "rendered_pixel_audit": None,
         "rendered_pdf_layout_audit": None,
@@ -656,6 +751,7 @@ def render_and_record(
             "template_used": build_report.get("template_used"),
             "starting_deck_used": build_report.get("starting_deck_used"),
             "build_mode": build_report.get("mode"),
+            "font_mapping": build_report.get("font_mapping"),
             "font_audit": val_report.get("font_check"),
         },
     }
@@ -723,7 +819,7 @@ def render_and_record(
     pdf_audit = _audit_pdf_fonts_and_tofu(expected_pdf, pptx_declared_fonts=declared_fonts)
     record["pdf_font_and_tofu_audit"] = pdf_audit
     min_body_floor = max(13.8, float(build_report.get("min_font_pt_enforced") or 14.0) - 0.2)
-    pdf_layout_audit = _audit_rendered_pdf_layout(expected_pdf, min_body_pt=min_body_floor, min_source_pt=11.8)
+    pdf_layout_audit = _audit_rendered_pdf_layout(expected_pdf, min_body_pt=min_body_floor, min_source_pt=13.8)
     record["rendered_pdf_layout_audit"] = pdf_layout_audit
     if pdf_layout_audit.get("overlap_slides"):
         record["issues"].append(
@@ -746,12 +842,14 @@ def render_and_record(
         record["render_status"] = "ok"
         record["png_dir"] = str(png_dir)
         record["png_paths"] = png_res["png_paths"]
+        record["png_sha256s"] = {Path(p).name: sha256_file(Path(p)) for p in png_res["png_paths"] if Path(p).is_file()}
         record["png_backend"] = png_res["backend"]
         record["png_dpi"] = dpi
 
         # Generate 3-column labeled contact sheet for 1-call full-deck visual QA
         cs_path = _build_contact_sheet(png_res["png_paths"], png_dir / "contact_sheet.png", cols=3)
         record["contact_sheet_path"] = cs_path
+        record["contact_sheet_sha256"] = sha256_file(Path(cs_path)) if cs_path and Path(cs_path).is_file() else None
 
         # Pixel-level audit (bottom-half whitespace + edge clipping)
         px_audit = _audit_rendered_pngs(png_res["png_paths"])
