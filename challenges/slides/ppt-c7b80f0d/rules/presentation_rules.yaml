@@ -1,0 +1,105 @@
+version: 1
+name: academic_ppt_rules
+description: >
+  Deterministic design, evidence grounding, and layout adaptation rules for
+  converting research papers into editable, verifiable academic presentations.
+
+narrative:
+  required_beats:
+    - title_and_positioning
+    - problem_and_gap
+    - core_method_or_mechanism
+    - key_experimental_evidence
+    - limitations_and_takeaway
+  optional_beats:
+    - background_and_prior_work
+    - experimental_setup
+    - ablation_and_error_analysis
+    - qualitative_case_study
+    - future_work_or_appendix
+  pacing:
+    target_seconds_per_slide: [45, 90]
+    short_talk_minutes_threshold: 8
+    short_talk_max_slides_hint: 8
+    standard_talk_minutes_threshold: 15
+    standard_talk_max_slides_hint: 14
+
+slide_density:
+  max_bullets_per_slide: 5
+  preferred_bullets_per_slide: 4
+  wide_figure_max_bullets: 3
+  max_words_per_bullet_en: 18
+  max_chars_per_bullet_zh: 36
+  max_title_chars_en: 72
+  max_title_chars_zh: 28
+  max_claim_chars_en: 140
+  max_claim_chars_zh: 55
+  one_claim_per_slide: true
+  action_title_ghost_deck: true
+  forbid_section_label_titles:
+    - "Introduction"
+    - "Method"
+    - "Experiments"
+    - "Results"
+    - "Conclusion"
+
+figure_layout_geometry:
+  wide_aspect_ratio_threshold: 1.65
+  wide_figure_arrangement: top_text_bottom_full_width_figure
+  wide_figure_height_share: [0.58, 0.70]
+  narrow_or_square_arrangement: left_text_right_figure
+  narrow_figure_width_share: [0.55, 0.62]
+  min_effective_ppi: 120
+  min_figure_area_ratio: 0.08
+  max_bottom_whitespace_blank_ratio: 0.98
+
+budget_stop_loss:
+  total_budget_seconds: 900
+  baseline_deliverable_deadline_seconds: 600
+  polish_stop_seconds: 780
+  max_polish_rounds: 2
+
+typography_and_layout:
+  min_title_font_pt: 20
+  min_claim_font_pt: 14
+  min_body_font_pt: 14
+  min_table_font_pt: 11
+  min_caption_font_pt: 10
+  overflow_resolution_order:
+    - condense_bullets_into_phrases
+    - move_secondary_details_to_speaker_notes
+    - split_slide_if_within_max_slides
+    - reduce_font_only_above_min_threshold
+  never_overwrite_template_elements:
+    - slide_master_background
+    - template_theme_colors
+    - footer_placeholder
+    - slide_number_placeholder
+    - date_placeholder
+    - master_logos_and_decorations
+
+evidence_and_integrity:
+  require_evidence_every_slide: true
+  figure_ref_must_exist_in_index: true
+  numbers_and_units_must_match_source: true
+  distinguish_schematic_from_data: true
+  distinguish_this_paper_from_prior_work: true
+  forbid_fabricating_missing_metrics: true
+  forbid_fabricating_render_previews: true
+
+speaker_notes:
+  require_non_empty_notes: true
+  max_lexical_overlap_ratio: 0.55
+  required_sections:
+    - transition
+    - emphasis
+    - qa_backup
+
+fallback_policy:
+  pdf_extractors_order:
+    - fitz
+    - pdfplumber
+    - pypdf
+    - pdftotext
+  pptx_builder_fallback: markdown_and_html_outline_with_partial_status
+  renderer_fallback: record_render_unavailable_without_fake_preview

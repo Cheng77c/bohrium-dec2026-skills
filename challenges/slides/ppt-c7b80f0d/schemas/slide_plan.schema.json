@@ -1,0 +1,293 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "slide_plan.schema.json",
+  "title": "Academic Presentation Slide Plan",
+  "description": "Evidence-anchored page-level slide specification produced from a research paper before PPTX construction.",
+  "type": "object",
+  "required": ["deck_meta", "slides"],
+  "properties": {
+    "deck_meta": {
+      "type": "object",
+      "required": ["title", "paper_source", "narrative_arc"],
+      "properties": {
+        "case_id": { "type": "string" },
+        "title": { "type": "string", "minLength": 1 },
+        "subtitle": { "type": "string" },
+        "authors": { "type": "string" },
+        "venue_or_date": { "type": "string" },
+        "language": { "type": "string", "enum": ["en", "zh", "bilingual", "other"] },
+        "audience": { "type": "string" },
+        "duration_minutes": { "type": ["number", "null"] },
+        "max_slides": { "type": ["integer", "null"], "minimum": 1 },
+        "paper_source": { "type": "string" },
+        "template_used": { "type": ["string", "null"] },
+        "starting_deck_used": { "type": ["string", "null"] },
+        "narrative_arc": {
+          "type": "array",
+          "items": { "type": "string" },
+          "minLength": 1,
+          "description": "Ordered storyline stages (e.g. Problem -> Method -> Key Evidence -> Ablation -> Limitations & Takeaway)."
+        },
+        "global_uncertainty": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "requirement_mappings": {
+          "type": "array",
+          "description": "Explicit mapping from case task.md / case.json requirements to slide IDs.",
+          "items": {
+            "type": "object",
+            "required": ["requirement", "covered_by_slides"],
+            "properties": {
+              "req_id": { "type": "string" },
+              "requirement": { "type": "string" },
+              "covered_by_slides": {
+                "type": "array",
+                "items": { "type": "string" }
+              },
+              "status": {
+                "type": "string",
+                "enum": ["covered", "partial", "not_applicable"],
+                "default": "covered"
+              },
+              "note": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "slides": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["slide_id", "role", "title", "claim", "bullets", "evidence", "notes"],
+        "properties": {
+          "slide_id": {
+            "type": "string",
+            "pattern": "^S[0-9]{2,}$",
+            "description": "Zero-padded slide identifier, e.g. S01, S02."
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "title",
+              "problem",
+              "background",
+              "contribution",
+              "method",
+              "architecture",
+              "experiment_setup",
+              "main_result",
+              "ablation_or_analysis",
+              "case_study",
+              "limitation",
+              "conclusion",
+              "appendix",
+              "custom"
+            ]
+          },
+          "operation": {
+            "type": "string",
+            "enum": ["create", "keep", "update", "insert"],
+            "default": "create",
+            "description": "Used when adapting a starting deck; defaults to create."
+          },
+          "source_slide_index": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "description": "0-based slide index in starting deck when operation is keep/update."
+          },
+          "layout_hint": {
+            "type": "string",
+            "enum": [
+              "title",
+              "section",
+              "title_and_body",
+              "text_and_figure",
+              "two_column",
+              "table_and_takeaway",
+              "figure_focus",
+              "conclusion",
+              "auto"
+            ],
+            "default": "auto"
+          },
+          "preferred_layout_name": {
+            "type": ["string", "null"],
+            "description": "Optional exact layout name from template_profile.json."
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 140
+          },
+          "claim": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240,
+            "description": "Single crisp takeaway claim for this slide (shown as subtitle/kicker or lead line)."
+          },
+          "bullets": {
+            "type": "array",
+            "maxItems": 6,
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 220
+            },
+            "description": "Concise spoken-friendly phrases (target <= 5 bullets, <= 18 words or <= 36 CJK chars each)."
+          },
+          "right_column_bullets": {
+            "type": "array",
+            "maxItems": 6,
+            "items": { "type": "string", "maxLength": 220 }
+          },
+          "visual": {
+            "type": ["object", "null"],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["figure", "table", "diagram_placeholder", "none"]
+              },
+              "ref_id": {
+                "type": ["string", "null"],
+                "description": "Canonical figure/table label from evidence_index.json, e.g. 'Fig. 1' or 'Table 2'."
+              },
+              "image_path": {
+                "type": ["string", "null"],
+                "description": "Path to cropped figure PNG extracted by extract_paper.py."
+              },
+              "subpanel": {
+                "type": ["string", "null"],
+                "enum": ["left", "right", "top", "bottom", null],
+                "description": "Optional sub-panel crop selection for wide multi-panel figures when a slide focuses on one panel."
+              },
+              "caption": {
+                "type": "string",
+                "description": "Concise caption preserving original numbering, units, and experimental vs schematic qualifier."
+              },
+              "is_schematic": {
+                "type": "boolean",
+                "default": false,
+                "description": "True if this visual is a conceptual/architecture schematic rather than measured experimental data."
+              },
+              "focus": {
+                "type": ["string", "null"],
+                "description": "Optional pointer to the specific panel, curve, or region of this figure to highlight."
+              },
+              "table_subset_note": {
+                "type": ["string", "null"],
+                "description": "Optional note explaining which key rows/columns were distilled from a larger paper table."
+              },
+              "table_data": {
+                "type": ["object", "null"],
+                "properties": {
+                  "headers": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                  },
+                  "rows": {
+                    "type": "array",
+                    "items": {
+                      "type": "array",
+                      "items": { "type": "string" }
+                    }
+                  },
+                  "unit_note": { "type": "string" }
+                }
+              }
+            }
+          },
+          "evidence": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["type", "locator", "page"],
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "enum": ["figure", "table", "section", "equation", "text", "metadata", "template_or_deck"]
+                },
+                "ref_id": {
+                  "type": ["string", "null"],
+                  "description": "Exact figure/table/equation ID if applicable, e.g. 'Fig. 2', 'Table 1', 'Eq. 3'."
+                },
+                "locator": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "Human-readable pointer, e.g. 'Sec. 3.2, Fig. 2, p. 5'."
+                },
+                "page": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "section": { "type": ["string", "null"] },
+                "quote": {
+                  "type": "string",
+                  "description": "Short verbatim quote or exact numbers+units from the source paper."
+                },
+                "source_file": { "type": ["string", "null"] },
+                "attribution": {
+                  "type": "string",
+                  "enum": ["this_paper", "prior_work", "baseline", "shared_benchmark", "uncertain"],
+                  "default": "this_paper"
+                }
+              }
+            }
+          },
+          "notes": {
+            "type": "object",
+            "required": ["transition", "emphasis", "qa_backup"],
+            "properties": {
+              "transition": {
+                "type": "string",
+                "description": "How this slide connects from the previous slide and leads to the next."
+              },
+              "emphasis": {
+                "type": "string",
+                "description": "What the speaker should emphasize verbally without repeating on-slide bullets verbatim."
+              },
+              "qa_backup": {
+                "type": "string",
+                "description": "Conditions, hyperparameters, caveats, or backup paper evidence for Q&A."
+              },
+              "timing_seconds": {
+                "type": ["integer", "null"],
+                "minimum": 5
+              }
+            }
+          },
+          "equations": {
+            "type": "array",
+            "maxItems": 3,
+            "description": "Optional key mathematical equations rendered via native OMML (pandoc + mc:AlternateContent) with Unicode fallback.",
+            "items": {
+              "type": "object",
+              "required": ["unicode_fallback"],
+              "properties": {
+                "latex": { "type": ["string", "null"] },
+                "label": { "type": ["string", "null"] },
+                "unicode_fallback": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          "metric_strip": {
+            "type": ["string", "null"],
+            "description": "Optional short metric highlight / callout text for templates providing a bottom citation/metric strip."
+          },
+          "remove_draft_shapes": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Optional names of stale non-placeholder shapes to remove when updating a starting deck slide."
+          },
+          "uncertainty": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "result_contract.schema.json",
+  "title": "Academic PPT Skill Output Result Contract",
+  "description": "Baseline structure for /app/output/result.json. All case-specific output_contract fields discovered from /input/case.json are merged at top level alongside these required tracking fields.",
+  "type": "object",
+  "required": ["case_id", "status", "sources", "uncertainty", "change_log"],
+  "additionalProperties": true,
+  "properties": {
+    "case_id": { "type": "string" },
+    "status": {
+      "type": "string",
+      "enum": ["completed", "partial", "failed"]
+    },
+    "limits": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Explicit description of any missing capability, unrendered preview, skipped extraction, or partial output."
+    },
+    "artifacts": {
+      "type": "object",
+      "properties": {
+        "pptx_path": { "type": ["string", "null"] },
+        "pdf_path": { "type": ["string", "null"] },
+        "png_paths": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "contact_sheet_png": { "type": ["string", "null"] },
+        "evidence_map_json": { "type": ["string", "null"] },
+        "evidence_map_csv": { "type": ["string", "null"] },
+        "slide_plan_json": { "type": ["string", "null"] },
+        "validation_report_json": { "type": ["string", "null"] },
+        "fallback_outline_path": { "type": ["string", "null"] }
+      }
+    },
+    "requirements_coverage": {
+      "type": "array",
+      "description": "Mapping from case task.md/case.json requirements to actual slide numbers and coverage status.",
+      "items": {
+        "type": "object",
+        "properties": {
+          "req_id": { "type": "string" },
+          "category": { "type": "string" },
+          "requirement": { "type": "string" },
+          "covered_by_slide_ids": { "type": "array", "items": { "type": "string" } },
+          "covered_by_slide_numbers": { "type": "array", "items": { "type": "integer" } },
+          "status": { "type": "string" },
+          "note": { "type": "string" }
+        }
+      }
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "role"],
+        "properties": {
+          "path": { "type": "string" },
+          "role": { "type": "string" },
+          "sha256": { "type": ["string", "null"] },
+          "pages": { "type": ["integer", "null"] },
+          "notes": { "type": "string" }
+        }
+      }
+    },
+    "uncertainty": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["category", "description"],
+        "properties": {
+          "category": { "type": "string" },
+          "slide_id": { "type": ["string", "null"] },
+          "description": { "type": "string" },
+          "mitigation": { "type": "string" }
+        }
+      }
+    },
+    "change_log": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["step", "action"],
+        "properties": {
+          "timestamp": { "type": "string" },
+          "step": { "type": "string" },
+          "action": { "type": "string" },
+          "details": { "type": ["string", "object", "array", "null"] }
+        }
+      }
+    },
+    "validation_summary": {
+      "type": "object",
+      "additionalProperties": true
+    },
+    "runtime_provenance": {
+      "type": "object",
+      "additionalProperties": true
+    }
+  }
+}
