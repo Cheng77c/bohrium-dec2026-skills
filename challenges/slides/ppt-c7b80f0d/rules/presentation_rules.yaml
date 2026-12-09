@@ -57,6 +57,7 @@ budget_stop_loss:
   total_budget_seconds: 900
   baseline_deliverable_deadline_seconds: 600
   polish_stop_seconds: 650
+  assemble_only_seconds: 780
   max_polish_rounds: 2
 
 typography_and_layout:

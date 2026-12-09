@@ -34,6 +34,7 @@ from common import (
     read_json,
     run_cmd,
     sha256_file,
+    split_sentences_safe,
     utc_now_iso,
     write_json,
 )
@@ -192,7 +193,7 @@ _SUB_MAP = str.maketrans("0123456789+-−()", "₀₁₂₃₄₅₆₇₈₉₊
 
 
 def _reconstruct_line_with_scripts(spans: List[Dict[str, Any]]) -> str:
-    """Reconstruct a PDF line from PyMuPDF spans while preserving scientific exponents (e.g. 8.65 × 10⁻⁴)."""
+    """Reconstruct a PDF line from PyMuPDF spans while preserving scientific exponents (e.g. 2.5 × 10⁻⁴)."""
     if not spans:
         return ""
     valid = [sp for sp in spans if sp.get("text")]
@@ -252,14 +253,14 @@ def _reconstruct_line_with_scripts(spans: List[Dict[str, Any]]) -> str:
             prev_x1 = x1
             prev_txt = txt
     raw_line = "".join(out_parts)
-    # Normalize spaced/mixed scientific notation like "8.65 × 10 −4" or "10⁻4" -> "8.65 × 10⁻⁴", "10⁻⁴"
+    # Normalize spaced/mixed scientific notation like "2.5 × 10 −4" or "10⁻4" -> "2.5 × 10⁻⁴", "10⁻⁴"
     raw_line = re.sub(
         r"(\d+(?:\.\d+)?\s*[×x]\s*10)\s*([+-−]\d{1,2})\b",
         lambda m: f"{m.group(1)}{m.group(2).translate(_SUP_MAP)}",
         raw_line,
     )
     raw_line = re.sub(
-        r"(10[⁻⁺])(\d{1,2})\b",
+        r"(10[⁻⁺][⁰¹²³⁴⁵⁶⁷⁸⁹]*)(\d{1,2})\b",
         lambda m: f"{m.group(1)}{m.group(2).translate(_SUP_MAP)}",
         raw_line,
     )
@@ -273,7 +274,6 @@ def _extract_in_text_mentions(
 ) -> None:
     """Attach verbatim in-text sentences referencing each Figure/Table (with page number) for strict binding verification."""
     for item in items:
-        disp = item.get("display_id") or ""
         num = str(item.get("number") or "").strip()
         kind = item.get("kind") or "figure"
         if not num:
@@ -291,7 +291,7 @@ def _extract_in_text_mentions(
             txt = _clean_text(p.get("text", ""))
             if not txt or len(txt) < 80:
                 continue
-            for sent in re.split(r"(?<=[.!?])\s+", txt):
+            for sent in split_sentences_safe(txt):
                 s = sent.strip()
                 if not (30 <= len(s) <= 240):
                     continue
@@ -327,7 +327,7 @@ def _find_ref_appendix_start_page(pages: List[Dict[str, Any]]) -> int:
 
 
 def _is_axis_or_prose_line(nxt: str) -> bool:
-    """Reject plot axis labels, table cells, or prose sentences when joining split section numbers."""
+    """Reject plot axis labels, table cells, equation fragments, or prose sentences using domain-agnostic structural rules."""
     s = nxt.strip()
     if len(s) < 4 or len(s) > 78:
         return True
@@ -335,20 +335,39 @@ def _is_axis_or_prose_line(nxt: str) -> bool:
         return True
     if _CAPTION_START_RE.match(s):
         return True
-    # Reject plot axis units, physics quantities, equation fragments, & table metric labels
-    if re.search(r"(?:\((?:s|ms|ns|nM|μM|µM|𝜇M|mM|Gy|eV|μm|µm|𝜇m|nmol|kGy)[^)]*\)|/\s*(?:s|eV)|win\s*%|agree\b|^\w+\s*=|\b(?:MeV|keV|GeV|TeV|nm|mm|cm)\b)", s, re.IGNORECASE):
+    # Reject lines with parenthesized physical/metric unit suffixes, slash units, percentages, or assignment syntax
+    if re.search(r"\([A-Za-zμµ°/%²³⁻¹⁻²·\s]{1,14}\)\s*$|%\s*$|\b[A-Za-z]{1,6}\s*/\s*[A-Za-z]{1,6}\b|^\w+\s*=", s):
         return True
-    if re.search(r"[=<>±×|αβγδεπλσμ]|^(?:H2|H₂|VUV|PPO|DPO|SFT|Then|The\s+edge|The\s+effective|The\s+net)\b", s):
+    # Reject high math/operator/chemical-formula density or math-symbol lines
+    math_ops = re.findall(r"[=<>±×÷|∑∫∂∇α-ωΑ-Ω₀-₉⁰-⁹]", s)
+    if math_ops and (len(math_ops) >= 2 or re.search(r"[=<>±×|α-ωΑ-Ω]", s)):
         return True
+    # Reject chemical formula prefixes (e.g. A2, AB3, X₂) or short ALL-CAPS acronym + numeric/table fragments
+    if re.match(r"^(?:[A-Z][a-z]?[0-9₀-₉]+|[A-Z]{2,5}\s*\d)", s):
+        return True
+    # Reject prose sentences starting with discourse connectors or determiner + multi-word lowercase predicate
+    words = s.split()
+    if re.match(
+        r"^(?:Then|Thus|Hence|Therefore|However|Moreover|Furthermore|Here|Note|Where|When|Since|While|Although|Because|Instead|Finally)\b",
+        s,
+    ):
+        return True
+    if len(words) >= 4 and re.match(r"^(?:The|This|That|These|Those|An?|It|We|Our|They)\s+[a-z]+\s+[a-z]+", s):
+        # Headings are typically short noun phrases or Title Case; prose sentences contain finite verbs or >=6 words
+        if len(words) >= 6 or re.search(
+            r"\b(?:is|are|was|were|be|been|has|have|had|can|could|may|might|will|would|shows?|gives?|yields?|provides?|indicates?|depends?|increases?|decreases?|remains?|exceeds?)\b",
+            s,
+        ):
+            return True
     if len(re.findall(r"\b[A-Za-z]{4,}\b", s)) == 0:
         return True
-    if s.endswith(".") and len(s.split()) > 6:
+    if s.endswith(".") and len(words) > 6:
         return True
     return False
 
 
 def _extract_split_and_inline_headings(lines: List[str]) -> List[Tuple[int, str]]:
-    """Extract section/subsection headings including PyMuPDF-split '6.2\\nCan DPO...' and RevTeX 'IV.\\nREFINED BOUNDS'."""
+    """Extract section/subsection headings including split 'N.M\\nTitle...' and Roman-numeral 'IV.\\nTITLE'."""
     out: List[Tuple[int, str]] = []
     skip_words = {
         "abstract", "references", "bibliography", "appendix", "acknowledgments", "acknowledgements",
@@ -358,7 +377,7 @@ def _extract_split_and_inline_headings(lines: List[str]) -> List[Tuple[int, str]
     n = len(lines)
     while i < n:
         ln = lines[i].strip()
-        # Case A: Split Roman numeral heading (RevTeX/APS: 'IV.' + 'REFINED BOUNDS' [+ continuation CAPS line])
+        # Case A: Split Roman numeral heading (e.g., 'IV.' + 'SECTION TITLE' [+ continuation CAPS line])
         if re.match(r"^[IVX]{1,4}\.$", ln) and i + 1 < n:
             nxt = lines[i + 1].strip()
             if not _is_axis_or_prose_line(nxt) and (nxt.isupper() or len(nxt.split()) <= 8):
@@ -370,7 +389,7 @@ def _extract_split_and_inline_headings(lines: List[str]) -> List[Tuple[int, str]
                 out.append((i + 1, re.sub(r"\s+", " ", full_h).strip()))
                 i += 2
                 continue
-        # Case B: Split Arabic section/subsection number ('3' + 'Results', '6.2' + 'Can DPO scale...')
+        # Case B: Split Arabic section/subsection number ('3' + 'Results', '4.2' + 'Ablation Study')
         m_num = re.match(r"^([1-9]\d?(?:\.[1-9]\d?)?)$", ln)
         if m_num and i + 1 < n:
             top_sec = int(m_num.group(1).split(".")[0])
@@ -381,10 +400,10 @@ def _extract_split_and_inline_headings(lines: List[str]) -> List[Tuple[int, str]
                     out.append((i + 1, f"{m_num.group(1)} {nxt}"))
                     i += 2
                     continue
-        # Case C: Single-line numbered/Roman heading ('3.2 Radiolysis...', 'IV. REFINED BOUNDS', '6.2 Can DPO...')
+        # Case C: Single-line numbered/Roman heading ('3.2 Analysis...', 'IV. DISCUSSION')
         m_one = re.match(r"^((?:[1-9]\d?(?:\.[1-9]\d?)?|[IVX]{1,4}\.)\s+[A-Z][^\n]{3,78})$", ln)
         if m_one and not _CAPTION_START_RE.match(ln):
-            # Reject numbered list items inside proofs ('2. Every passive...' or '1. We show that...')
+            # Reject numbered list items inside prose/proofs (e.g. '1. We show that...')
             body_part = re.sub(r"^(?:[1-9]\d?(?:\.[1-9]\d?)?|[IVX]{1,4}\.)\s+", "", ln)
             if not _is_axis_or_prose_line(body_part) and not re.match(r"^\d+\.\s+[A-Z][a-z]+\s+[a-z]+\s+[a-z]+", ln):
                 out.append((i, re.sub(r"\s+", " ", ln).strip()))
@@ -431,7 +450,7 @@ def _build_result_sections(
         pno = int(s.get("page") or 0)
         if pno >= ref_start_page or skip_head_re.match(h):
             continue
-        # Reject numbered proof list items like "2. Every passive"
+        # Reject numbered prose list items (e.g. "2. First condition...")
         if re.match(r"^\d+\.\s+[A-Z][a-z]+\s+[a-z]+", h):
             continue
         nk = _norm_h(h)[:36]
@@ -453,7 +472,7 @@ def _build_result_sections(
         is_lim = any(k in h_low for k in ("limitation", "conclusion", "discussion", "future", "outlook", "summary", "relation to prior"))
         role_guess = "intro" if is_intro else ("limitation" if is_lim else "core_section")
         exc = _clean_text(sec.get("excerpt") or "")
-        sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+", exc) if 30 <= len(s.strip()) <= 200]
+        sents = [s.strip() for s in split_sentences_safe(exc) if 30 <= len(s.strip()) <= 200]
         key_sent = sents[0] if sents else exc[:170]
         out.append(
             {
@@ -921,7 +940,7 @@ def _crop_figures_with_fitz(
     doc: Any,
     figures: List[Dict[str, Any]],
     out_dir: Path,
-    dpi: int = 260,
+    dpi: int = 200,
     crop_overrides: Optional[Dict[str, Dict[str, Any]]] = None,
     page_dicts: Optional[Dict[int, Dict[str, Any]]] = None,
     tables: Optional[List[Dict[str, Any]]] = None,
@@ -974,10 +993,14 @@ def _crop_figures_with_fitz(
                 fig["crop_status"] = "cropped"
                 overridden_ids.add(cid)
 
-    # Group remaining figures by page
+    # Group remaining figures by page (skip appendix figures once >=6 main-body figures exist to save render time)
+    main_fig_count = sum(1 for f in figures if not f.get("is_appendix"))
     figs_by_page: Dict[int, List[Dict[str, Any]]] = {}
     for fig in figures:
         if fig.get("canonical_id") in overridden_ids:
+            continue
+        if fig.get("is_appendix") and main_fig_count >= 6:
+            fig["crop_status"] = "skipped_appendix"
             continue
         figs_by_page.setdefault(fig["page"], []).append(fig)
 
@@ -1430,6 +1453,12 @@ def extract_with_fitz(
                                 tables.append(cap2)
                         break
 
+    # Mark appendix figures BEFORE cropping so appendix figures can be skipped when main-body figures suffice
+    ref_start_page = _find_ref_appendix_start_page(pages)
+    for f in figures:
+        f_disp = f.get("display_id") or ""
+        f["is_appendix"] = bool(int(f.get("page") or 0) >= ref_start_page or re.match(r"^(?:Fig\.?|Figure)\s*[SA]\d+", f_disp, re.I))
+
     # Crop figure regions
     _crop_figures_with_fitz(
         doc,
@@ -1628,7 +1657,7 @@ def _clean_table_grid(
     if num_ratio < 0.12 and any(re.match(r"^[a-z]{2,}", r[0]) for r in data_rows[:4] if r and r[0]):
         return None
 
-    # Safe row-group forward-fill on col 0 when col 0 is a sparse group label (e.g. Electrons / VUV) and col 1 is dense
+    # Safe row-group forward-fill on col 0 when col 0 is a sparse group label and col 1 is dense
     if n_cols >= 3 and len(data_rows) >= 3:
         c0_filled = [i for i, r in enumerate(data_rows) if r[0].strip()]
         c0_empty = [i for i, r in enumerate(data_rows) if not r[0].strip()]
@@ -2102,23 +2131,32 @@ def _extract_authors_and_venue(
                     if len(cand_lines) >= 2:
                         break
         authors = " | ".join(cand_lines)
-    authors = re.sub(r"\s+", " ", authors).strip()[:120]
-    return authors, venue[:80]
+    authors = re.sub(r"\s+", " ", authors).strip()[:120].rstrip(" ,;:-—")
+    venue = venue[:80].rstrip(" ,;:-—")
+    return authors, venue
 
 
-def _extract_limitation_snippets(pages: List[Dict[str, Any]], sections: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Extract verbatim limitation / open-problem / scope sentences from Discussion/Limitations/Conclusion pages."""
+def _extract_limitation_snippets(
+    pages: List[Dict[str, Any]],
+    sections: List[Dict[str, Any]],
+    ref_start_page: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Extract verbatim limitation / open-problem / scope sentences from Discussion/Limitations/Conclusion pages (strictly before References)."""
+    max_body_page = (ref_start_page - 1) if ref_start_page else len(pages)
     lim_pages: List[int] = []
     for sec in sections:
+        if int(sec.get("page") or 0) > max_body_page:
+            continue
         h = (sec.get("heading") or "").lower()
         if any(k in h for k in ("limitation", "discussion", "conclusion", "future", "open", "outlook", "caveat", "summary", "scope")):
             if sec["page"] not in lim_pages:
                 lim_pages.append(sec["page"])
-    # Also inspect last 2 non-reference pages as fallback
+    # Also inspect last 2 non-reference main-body pages as fallback
     non_ref_pages = [
         p["page"]
         for p in pages
-        if p.get("char_count", 0) >= 80
+        if p["page"] <= max_body_page
+        and p.get("char_count", 0) >= 80
         and not re.match(r"^(?:References|Bibliography|参考文献)\b", (p.get("text") or "").strip()[:40], re.I)
     ]
     for pno in non_ref_pages[-2:]:
@@ -2138,7 +2176,7 @@ def _extract_limitation_snippets(pages: List[Dict[str, Any]], sections: List[Dic
         ref_m = re.search(r"\b(?:References|Acknowledgments|Acknowledgements|参考文献)\b", txt)
         if ref_m:
             txt = txt[: ref_m.start()]
-        for sent in re.split(r"(?<=[.!?])\s+", txt):
+        for sent in split_sentences_safe(txt):
             s = sent.strip()
             if 55 <= len(s) <= 210 and lim_re.search(s):
                 key = s[:50].lower()
@@ -2161,7 +2199,8 @@ def _extract_key_equations(pages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         txt = p.get("text", "")
         if len(txt) < 80:
             continue
-        for ln in txt.splitlines():
+        lines = txt.splitlines()
+        for li, ln in enumerate(lines):
             s = re.sub(r"\s+", " ", ln).strip()
             m = eq_num_re.match(s)
             if not m:
@@ -2172,10 +2211,16 @@ def _extract_key_equations(pages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 continue
             # Filter out prose lines ending in a parenthetical number like "see Section (2)"
             words = body.split()
-            if len(words) > 14 or "=" not in body or not math_sig_re.search(body):
+            if len(words) > 14 or not re.search(r"[=≤≥≈]", body) or not math_sig_re.search(body):
                 continue
             if re.search(r"\b(?:the|that|with|from|which|where|when|this|these|table|figure)\b", body, re.I) and len(words) > 7:
                 continue
+            # Preserve stacked operator subscript on immediately following line (e.g. inf/sup/min/max/sum limits)
+            if re.search(r"\b(?:inf|sup|min|max|lim)\b|[∑∏∫]", body) and li + 1 < len(lines):
+                nxt_s = re.sub(r"\s+", " ", lines[li + 1]).strip()
+                if 1 <= len(nxt_s) <= 22 and not re.search(r"[.!?]$", nxt_s) and len(nxt_s.split()) <= 4:
+                    if re.search(r"[∈=<>≤≥α-ωΑ-Ω]", nxt_s) or len(nxt_s) <= 8:
+                        body = re.sub(r"(\b(?:inf|sup|min|max|lim)\b|[∑∏∫])(?!_)", rf"\1_{{{nxt_s}}}", body, count=1)
             seen_labels.add(label)
             eqs.append({"page": pno, "label": label, "unicode_fallback": body, "latex": ""})
             if len(eqs) >= 4:
@@ -2214,7 +2259,7 @@ def extract_with_pdfplumber(pdf_path: Path) -> Dict[str, Any]:
     pages = []
     with pdfplumber.open(str(pdf_path)) as pdf:
         for idx, page in enumerate(pdf.pages):
-            txt = page.extract_text() or ""
+            txt = page.extract_text(x_tolerance=1.5) or ""
             pages.append(
                 {
                     "page": idx + 1,
@@ -2224,6 +2269,13 @@ def extract_with_pdfplumber(pdf_path: Path) -> Dict[str, Any]:
                     "text": txt,
                 }
             )
+    # If pdfplumber still produces glued words (low space density < 8%), prefer pdftotext when available
+    tot_chars = sum(len(p["text"]) for p in pages)
+    tot_spaces = sum(p["text"].count(" ") for p in pages)
+    if tot_chars > 500 and (tot_spaces / max(tot_chars, 1)) < 0.08 and shutil.which("pdftotext"):
+        alt = extract_with_pdftotext(pdf_path)
+        if alt.get("status") == "ok" and alt.get("pages"):
+            return alt
     figs, tabs = _extract_captions_from_plain_pages(pages)
     return {
         "status": "ok",
@@ -2597,11 +2649,15 @@ def extract_paper(
 
     title, abstract = _guess_title_and_abstract(pages, raw.get("metadata", {}))
     extracted_authors, extracted_venue = _extract_authors_and_venue(pages, raw.get("metadata", {}), title)
-    limitation_snippets = _extract_limitation_snippets(pages, sections)
+    limitation_snippets = _extract_limitation_snippets(pages, sections, ref_start_page=ref_start_page)
     extracted_equations = _extract_key_equations(pages)
 
-    # Warn if figures couldn't be cropped or triggered border-ink clip warning
-    uncropped = [f["display_id"] for f in raw.get("figures", []) if not f.get("image_path")]
+    # Warn if main-body figures couldn't be cropped or triggered border-ink clip warning
+    uncropped = [
+        f["display_id"]
+        for f in raw.get("figures", [])
+        if not f.get("image_path") and f.get("crop_status") != "skipped_appendix"
+    ]
     if uncropped:
         issues.append(
             {

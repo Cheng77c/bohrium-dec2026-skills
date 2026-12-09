@@ -15,7 +15,9 @@ deliverables exist before heavier steps run.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import importlib.metadata
+import importlib.util
 import os
 import re
 import shutil
@@ -30,6 +32,7 @@ from common import (
     get_runtime_paths,
     list_installed_fonts,
     read_json,
+    rewrite_paths_to_platform,
     run_cmd,
     sha256_file,
     utc_now_iso,
@@ -38,17 +41,22 @@ from common import (
 
 
 def probe_python_module(import_name: str, dist_name: Optional[str] = None) -> Dict[str, Any]:
+    """Check Python module availability & version without eagerly importing heavy packages (e.g. jsonschema ~3s)."""
     try:
-        mod = __import__(import_name)
+        spec = importlib.util.find_spec(import_name)
+        if spec is None:
+            return {"available": False, "error": f"No module named '{import_name}'"}
         ver = None
-        if dist_name:
+        for cand_dist in (dist_name, import_name):
+            if not cand_dist:
+                continue
             try:
-                ver = importlib.metadata.version(dist_name)
+                ver = importlib.metadata.version(cand_dist)
+                if ver:
+                    break
             except importlib.metadata.PackageNotFoundError:
                 pass
-        if not ver:
-            ver = getattr(mod, "__version__", None)
-        return {"available": True, "version": str(ver) if ver else "unknown"}
+        return {"available": True, "version": str(ver) if ver else "installed"}
     except Exception as exc:
         return {"available": False, "error": str(exc)}
 
@@ -77,17 +85,23 @@ def probe_environment() -> Dict[str, Any]:
         "lxml": probe_python_module("lxml", "lxml"),
         "pyyaml": probe_python_module("yaml", "PyYAML"),
     }
-    bins = {
-        "soffice": probe_binary(["soffice", "libreoffice"], "--version"),
-        "pdftotext": probe_binary(["pdftotext"], "-v"),
-        "pdftoppm": probe_binary(["pdftoppm"], "-v"),
-        "pdfinfo": probe_binary(["pdfinfo"], "-v"),
-        "pdffonts": probe_binary(["pdffonts"], "-v"),
-        "pandoc": probe_binary(["pandoc"], "--version"),
-        "fc_list": probe_binary(["fc-list"], "--version"),
-        "tesseract": probe_binary(["tesseract"], "--version"),
-    }
-    fc_ok, fonts = list_installed_fonts()
+    bin_specs = [
+        ("soffice", ["soffice", "libreoffice"], "--version"),
+        ("pdftotext", ["pdftotext"], "-v"),
+        ("pdftoppm", ["pdftoppm"], "-v"),
+        ("pdfinfo", ["pdfinfo"], "-v"),
+        ("pdffonts", ["pdffonts"], "-v"),
+        ("pandoc", ["pandoc"], "--version"),
+        ("fc_list", ["fc-list"], "--version"),
+        ("tesseract", ["tesseract"], "--version"),
+    ]
+    bins: Dict[str, Dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        bin_futs = {k: pool.submit(probe_binary, names, arg) for k, names, arg in bin_specs}
+        fc_fut = pool.submit(list_installed_fonts)
+        for k, fut in bin_futs.items():
+            bins[k] = fut.result()
+        fc_ok, fonts = fc_fut.result()
 
     # Select best PDF backend
     pdf_backend = None
@@ -742,6 +756,8 @@ def write_bootstrap_result(output_dir: Path, case_profile: Dict[str, Any], env_c
     for fname in case_profile.get("discovered_contract_fields", {}):
         if fname not in payload:
             payload[fname] = None
+    input_dir_p = Path(case_profile["input_dir"]) if case_profile.get("input_dir") else None
+    payload = rewrite_paths_to_platform(payload, output_dir=output_dir, input_dir=input_dir_p)
     write_json(result_path, payload)
     return result_path
 

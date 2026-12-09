@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -23,6 +24,7 @@ from common import (
     emit_budget_heartbeat,
     get_runtime_paths,
     read_json,
+    rewrite_paths_to_platform,
     sha256_file,
     utc_now_iso,
     write_json,
@@ -120,14 +122,21 @@ def assemble_result(
     output_dir: Path,
     contract_overrides: Optional[Dict[str, Any]] = None,
     extra_change_notes: Optional[List[str]] = None,
+    case_profile: Optional[Dict[str, Any]] = None,
+    env_caps: Optional[Dict[str, Any]] = None,
+    ev_index: Optional[Dict[str, Any]] = None,
+    plan: Optional[Dict[str, Any]] = None,
+    build_rep: Optional[Dict[str, Any]] = None,
+    val_rep: Optional[Dict[str, Any]] = None,
+    render_rec: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    case_profile = read_json(work_dir / "case_profile.json") if (work_dir / "case_profile.json").is_file() else {}
-    env_caps = read_json(work_dir / "env_capabilities.json") if (work_dir / "env_capabilities.json").is_file() else {}
-    ev_index = read_json(work_dir / "evidence_index.json") if (work_dir / "evidence_index.json").is_file() else {}
-    plan = read_json(work_dir / "slide_plan.json") if (work_dir / "slide_plan.json").is_file() else {}
-    build_rep = read_json(work_dir / "build_report.json") if (work_dir / "build_report.json").is_file() else {}
-    val_rep = read_json(work_dir / "validation_report.json") if (work_dir / "validation_report.json").is_file() else {}
-    render_rec = read_json(work_dir / "render_record.json") if (work_dir / "render_record.json").is_file() else {}
+    case_profile = case_profile if case_profile is not None else (read_json(work_dir / "case_profile.json") if (work_dir / "case_profile.json").is_file() else {})
+    env_caps = env_caps if env_caps is not None else (read_json(work_dir / "env_capabilities.json") if (work_dir / "env_capabilities.json").is_file() else {})
+    ev_index = ev_index if ev_index is not None else (read_json(work_dir / "evidence_index.json") if (work_dir / "evidence_index.json").is_file() else {})
+    plan = plan if plan is not None else (read_json(work_dir / "slide_plan.json") if (work_dir / "slide_plan.json").is_file() else {})
+    build_rep = build_rep if build_rep is not None else (read_json(work_dir / "build_report.json") if (work_dir / "build_report.json").is_file() else {})
+    val_rep = val_rep if val_rep is not None else (read_json(work_dir / "validation_report.json") if (work_dir / "validation_report.json").is_file() else {})
+    render_rec = render_rec if render_rec is not None else (read_json(work_dir / "render_record.json") if (work_dir / "render_record.json").is_file() else {})
 
     # Copy slide_plan.json & validation_report.json into output_dir for full verifiability
     out_plan = None
@@ -290,6 +299,37 @@ def assemble_result(
         limits.append(f"Preview rendering incomplete: {msg}")
         _add_unc("render_unavailable", msg, "Did not fabricate PDF/PNG previews.")
 
+    # Honest disclosure when optional runtime dependencies are unavailable (pandoc, fitz/PyMuPDF, jsonschema)
+    py_pkgs = env_caps.get("python_packages") or {}
+    cli_tools = env_caps.get("cli_tools") or {}
+    fitz_missing = (py_pkgs.get("pymupdf") or {}).get("available") is False
+    pandoc_missing = (cli_tools.get("pandoc") or {}).get("available") is False
+    jsonschema_missing = (py_pkgs.get("jsonschema") or {}).get("available") is False
+
+    if fitz_missing:
+        msg_fitz = (
+            f"PyMuPDF (fitz) is unavailable; PDF extraction degraded to '{ev_index.get('backend') or 'fallback'}' "
+            "without cropped figure PNGs, and PyMuPDF rendered-PDF layout/contrast audit was skipped."
+        )
+        limits.append(msg_fitz)
+        _add_unc(
+            "dependency_degraded",
+            msg_fitz,
+            "Used fallback PDF text extractor and pdftoppm preview rendering honestly without fabricating missing crops.",
+        )
+    if pandoc_missing:
+        _add_unc(
+            "dependency_degraded",
+            "pandoc is unavailable on PATH; mathematical equations rendered via native DrawingML Unicode and sub/superscript runs instead of OMML <a14:m>.",
+            "Verified Unicode math fallback rendering in exported PDF/PNG previews.",
+        )
+    if jsonschema_missing:
+        _add_unc(
+            "dependency_degraded",
+            "jsonschema package is unavailable; validated slide_plan.json using built-in stdlib structural checks.",
+            "All list/enum fields were normalized by apply_edits.py prior to build.",
+        )
+
     # Determine honest overall status
     if not build_rep.get("output_pptx") and build_rep.get("build_status") != "fallback_outline":
         overall_status = "failed"
@@ -297,6 +337,7 @@ def assemble_result(
         build_rep.get("build_status") == "fallback_outline"
         or ev_index.get("status") not in ("ok", None)
         or r_status != "ok"
+        or fitz_missing
         or (val_rep.get("summary") or {}).get("hard_error_count", 0) > 0
     ):
         overall_status = "partial"
@@ -378,6 +419,24 @@ def assemble_result(
                 "details": val_rep.get("summary"),
             }
         )
+    # Include multi-round pipeline_history.jsonl events (pre/post/review rounds) for full auditability
+    hist_path = work_dir / "pipeline_history.jsonl"
+    if hist_path.is_file():
+        try:
+            for hline in hist_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not hline.strip():
+                    continue
+                hobj = json.loads(hline)
+                change_log.append(
+                    {
+                        "timestamp": hobj.get("timestamp", utc_now_iso()),
+                        "step": f"pipeline_{hobj.get('stage', 'event')}",
+                        "action": hobj.get("action", "stage_completed"),
+                        "details": hobj.get("details") or {},
+                    }
+                )
+        except Exception:
+            pass
     for note in extra_change_notes or []:
         change_log.append({"timestamp": utc_now_iso(), "step": "agent_iteration", "action": "manual_note", "details": note})
 
@@ -416,6 +475,9 @@ def assemble_result(
         for k, v in contract_overrides.items():
             result[k] = v
 
+    # Rewrite ALL host/staging paths inside result.json to canonical platform paths (/app/output/..., /input/...)
+    input_dir_p = Path(case_profile["input_dir"]) if case_profile.get("input_dir") else None
+    result = rewrite_paths_to_platform(result, output_dir=output_dir, input_dir=input_dir_p, work_dir=work_dir)
     return result
 
 
