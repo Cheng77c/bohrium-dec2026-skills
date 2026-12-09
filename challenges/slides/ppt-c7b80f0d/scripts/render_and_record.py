@@ -18,18 +18,29 @@ import os
 import re
 import shutil
 import sys
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from common import (
+    contrast_ratio,
     emit_budget_heartbeat,
     get_runtime_paths,
+    load_presentation_rules,
+    read_font_cmap_codepoints,
     read_json,
+    resolve_host_font_file,
     run_cmd,
     sha256_file,
     utc_now_iso,
     write_json,
 )
+
+_RULES = load_presentation_rules()
+_TYPO_RULES = _RULES.get("typography_and_layout") or {}
+_MIN_BODY_PT_RULE = float(_TYPO_RULES.get("min_body_font_pt", 14.0)) - 0.2
+_MIN_SOURCE_PT_RULE = float(_TYPO_RULES.get("min_source_font_pt", 14.0)) - 0.2
+_MIN_GAP_PT_RULE = float(_TYPO_RULES.get("min_text_vertical_gap_pt", 4.0))
 
 
 def _count_pdf_pages(pdf_path: Path) -> Optional[int]:
@@ -73,7 +84,31 @@ def _verify_png_integrity(png_path: Path) -> bool:
         return False
 
 
-def _render_pdf_to_pngs(pdf_path: Path, png_dir: Path, dpi: int = 100) -> Dict[str, Any]:
+def _group_contiguous_pages(pages: List[int]) -> List[Tuple[int, int]]:
+    """Group sorted 1-based page numbers into contiguous (start, end) ranges for minimal pdftoppm calls."""
+    if not pages:
+        return []
+    uniq = sorted({int(p) for p in pages if int(p) >= 1})
+    ranges: List[Tuple[int, int]] = []
+    s = e = uniq[0]
+    for p in uniq[1:]:
+        if p == e + 1:
+            e = p
+        else:
+            ranges.append((s, e))
+            s = e = p
+    ranges.append((s, e))
+    return ranges
+
+
+def _render_pdf_to_pngs(
+    pdf_path: Path,
+    png_dir: Path,
+    dpi: int = 100,
+    changed_pages: Optional[List[int]] = None,
+    prev_png_dir: Optional[Path] = None,
+    total_pages: Optional[int] = None,
+) -> Dict[str, Any]:
     png_dir.mkdir(parents=True, exist_ok=True)
     tmp_dir = png_dir / ".tmp_render"
     if tmp_dir.exists():
@@ -82,46 +117,134 @@ def _render_pdf_to_pngs(pdf_path: Path, png_dir: Path, dpi: int = 100) -> Dict[s
 
     pdftoppm = shutil.which("pdftoppm")
     pdftoppm_err = "pdftoppm not found"
-    rendered_tmp: List[Path] = []
+    rendered_by_page: Dict[int, Path] = {}
+    reused_pages: List[int] = []
+    rendered_pages: List[int] = []
     backend_used: Optional[str] = None
 
-    if pdftoppm:
-        prefix = tmp_dir / "slide"
-        rc, out, err = run_cmd([pdftoppm, "-png", "-r", str(dpi), str(pdf_path), str(prefix)], timeout=90)
-        if rc == 0:
-            raw_pngs = sorted(tmp_dir.glob("slide-*.png"))
-            if raw_pngs and all(_verify_png_integrity(p) for p in raw_pngs):
-                rendered_tmp = raw_pngs
-                backend_used = "pdftoppm"
+    # Incremental path: reuse cached PNGs for unchanged slides when prev_png_dir has valid slide_NN.png files
+    incremental_pages_to_render: Optional[List[int]] = None
+    if changed_pages is not None and prev_png_dir is not None and prev_png_dir.is_dir() and total_pages and total_pages >= 1:
+        changed_set = {int(p) for p in changed_pages if 1 <= int(p) <= total_pages}
+        reusable: Dict[int, Path] = {}
+        need_render: List[int] = []
+        for pno in range(1, total_pages + 1):
+            cached = prev_png_dir / f"slide_{pno:02d}.png"
+            if pno not in changed_set and _verify_png_integrity(cached):
+                reusable[pno] = cached
             else:
-                pdftoppm_err = "pdftoppm output missing or failed PNG integrity check"
-        else:
-            pdftoppm_err = err.strip() or out.strip()
+                need_render.append(pno)
+        if reusable:
+            incremental_pages_to_render = need_render
+            for pno, cpath in reusable.items():
+                dst_tmp = tmp_dir / f"reused_{pno:02d}.png"
+                shutil.copy2(cpath, dst_tmp)
+                rendered_by_page[pno] = dst_tmp
+                reused_pages.append(pno)
+            if not need_render:
+                backend_used = "cached"
 
-    # Fallback: PyMuPDF
-    if not rendered_tmp:
-        try:
-            import fitz  # type: ignore
+    if incremental_pages_to_render is not None:
+        if incremental_pages_to_render and pdftoppm:
+            ok_inc = True
+            for p_start, p_end in _group_contiguous_pages(incremental_pages_to_render):
+                prefix = tmp_dir / f"inc_{p_start}_{p_end}"
+                rc, out, err = run_cmd(
+                    [pdftoppm, "-png", "-r", str(dpi), "-f", str(p_start), "-l", str(p_end), str(pdf_path), str(prefix)],
+                    timeout=90,
+                )
+                if rc != 0:
+                    ok_inc = False
+                    pdftoppm_err = err.strip() or out.strip()
+                    break
+                got = sorted(tmp_dir.glob(f"inc_{p_start}_{p_end}-*.png"))
+                expected_cnt = p_end - p_start + 1
+                if len(got) != expected_cnt or not all(_verify_png_integrity(p) for p in got):
+                    ok_inc = False
+                    pdftoppm_err = f"pdftoppm incremental range {p_start}-{p_end} missing or corrupted PNG"
+                    break
+                for offset, fp in enumerate(got):
+                    pno = p_start + offset
+                    rendered_by_page[pno] = fp
+                    rendered_pages.append(pno)
+            if ok_inc:
+                backend_used = "pdftoppm_incremental"
+            else:
+                # Fall back to full/fitz render cleanly
+                for pno in list(rendered_pages):
+                    rendered_by_page.pop(pno, None)
+                rendered_pages.clear()
+                incremental_pages_to_render = list(range(1, (total_pages or 0) + 1))
+                reused_pages.clear()
+                rendered_by_page.clear()
+        elif incremental_pages_to_render and not pdftoppm:
+            # PyMuPDF incremental fallback
+            try:
+                import fitz  # type: ignore
 
-            for old in tmp_dir.glob("*.png"):
-                old.unlink()
-            with fitz.open(str(pdf_path)) as doc:
-                for idx, page in enumerate(doc, start=1):
-                    pix = page.get_pixmap(dpi=dpi, alpha=False)
-                    out_png = tmp_dir / f"slide_{idx:02d}.png"
-                    pix.save(str(out_png))
-                    if not _verify_png_integrity(out_png):
-                        raise RuntimeError(f"Truncated PNG rendered at slide {idx}")
-                    rendered_tmp.append(out_png)
-            backend_used = "fitz"
-        except Exception as exc:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            return {
-                "status": "unavailable",
-                "backend": None,
-                "error": f"pdftoppm failed ({pdftoppm_err}); PyMuPDF fallback failed ({exc})",
-                "png_paths": [],
-            }
+                with fitz.open(str(pdf_path)) as doc:
+                    for pno in incremental_pages_to_render:
+                        if 1 <= pno <= len(doc):
+                            pix = doc[pno - 1].get_pixmap(dpi=dpi, alpha=False)
+                            out_png = tmp_dir / f"slide_{pno:02d}.png"
+                            pix.save(str(out_png))
+                            if not _verify_png_integrity(out_png):
+                                raise RuntimeError(f"Truncated PNG rendered at slide {pno}")
+                            rendered_by_page[pno] = out_png
+                            rendered_pages.append(pno)
+                backend_used = "fitz_incremental"
+            except Exception:
+                rendered_by_page.clear()
+                reused_pages.clear()
+                rendered_pages.clear()
+
+    rendered_tmp: List[Path] = []
+    if backend_used is not None and total_pages and len(rendered_by_page) == total_pages:
+        rendered_tmp = [rendered_by_page[pno] for pno in range(1, total_pages + 1)]
+    else:
+        reused_pages.clear()
+        rendered_pages.clear()
+        if pdftoppm:
+            prefix = tmp_dir / "slide"
+            rc, out, err = run_cmd([pdftoppm, "-png", "-r", str(dpi), str(pdf_path), str(prefix)], timeout=90)
+            if rc == 0:
+                raw_pngs = sorted(tmp_dir.glob("slide-*.png"))
+                if raw_pngs and all(_verify_png_integrity(p) for p in raw_pngs):
+                    rendered_tmp = raw_pngs
+                    rendered_pages = list(range(1, len(raw_pngs) + 1))
+                    backend_used = "pdftoppm"
+                else:
+                    pdftoppm_err = "pdftoppm output missing or failed PNG integrity check"
+            else:
+                pdftoppm_err = err.strip() or out.strip()
+
+        # Fallback: PyMuPDF
+        if not rendered_tmp:
+            try:
+                import fitz  # type: ignore
+
+                for old in tmp_dir.glob("*.png"):
+                    old.unlink()
+                with fitz.open(str(pdf_path)) as doc:
+                    for idx, page in enumerate(doc, start=1):
+                        pix = page.get_pixmap(dpi=dpi, alpha=False)
+                        out_png = tmp_dir / f"slide_{idx:02d}.png"
+                        pix.save(str(out_png))
+                        if not _verify_png_integrity(out_png):
+                            raise RuntimeError(f"Truncated PNG rendered at slide {idx}")
+                        rendered_tmp.append(out_png)
+                        rendered_pages.append(idx)
+                backend_used = "fitz"
+            except Exception as exc:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                return {
+                    "status": "unavailable",
+                    "backend": None,
+                    "error": f"pdftoppm failed ({pdftoppm_err}); PyMuPDF fallback failed ({exc})",
+                    "png_paths": [],
+                    "rendered_pages": [],
+                    "reused_pages": [],
+                }
 
     # Atomic swap of verified PNGs into png_dir
     for old in list(png_dir.glob("slide_*.png")) + list(png_dir.glob("slide-*.png")):
@@ -135,7 +258,14 @@ def _render_pdf_to_pngs(pdf_path: Path, png_dir: Path, dpi: int = 100) -> Dict[s
         os.replace(src_p, target)
         normalized.append(str(target))
     shutil.rmtree(tmp_dir, ignore_errors=True)
-    return {"status": "ok", "backend": backend_used, "dpi": dpi, "png_paths": normalized}
+    return {
+        "status": "ok",
+        "backend": backend_used,
+        "dpi": dpi,
+        "png_paths": normalized,
+        "rendered_pages": sorted(rendered_pages),
+        "reused_pages": sorted(reused_pages),
+    }
 
 
 def _build_contact_sheet(png_paths: List[str], out_path: Path, cols: int = 3, thumb_w: int = 560) -> Optional[str]:
@@ -168,7 +298,7 @@ def _build_contact_sheet(png_paths: List[str], out_path: Path, cols: int = 3, th
             draw.text((x0 + 4, y0 + 5), f"Slide {idx + 1:02d} ({p.name})", fill=(25, 32, 42))
             draw.rectangle([x0 - 1, y0 + hdr - 1, x0 + thumb_w, y0 + hdr + thumb_h], outline=(160, 170, 182), width=2)
             with Image.open(p) as im:
-                im_rgb = im.convert("RGB").resize((thumb_w, thumb_h), Image.Resampling.LANCZOS)
+                im_rgb = im.convert("RGB").resize((thumb_w, thumb_h), Image.Resampling.BILINEAR)
                 canvas.paste(im_rgb, (x0, y0 + hdr))
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -178,11 +308,22 @@ def _build_contact_sheet(png_paths: List[str], out_path: Path, cols: int = 3, th
         return None
 
 
-def _audit_rendered_pngs(png_paths: List[str]) -> Dict[str, Any]:
+def _audit_rendered_pngs(
+    png_paths: List[str],
+    only_pages: Optional[List[int]] = None,
+    prev_audit: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Pixel-level audit of rendered slide PNGs: bottom-half whitespace & outer border clipping."""
     per_slide: List[Dict[str, Any]] = []
     bottom_warn_slides: List[int] = []
     border_warn_slides: List[int] = []
+    prev_by_slide: Dict[int, Dict[str, Any]] = {}
+    if only_pages is not None and isinstance(prev_audit, dict) and prev_audit.get("available"):
+        for ps in prev_audit.get("per_slide") or []:
+            sn = ps.get("slide_number")
+            if isinstance(sn, int):
+                prev_by_slide[sn] = ps
+    only_set = set(only_pages) if only_pages is not None else None
     try:
         from PIL import Image
         import numpy as np
@@ -195,6 +336,14 @@ def _audit_rendered_pngs(png_paths: List[str]) -> Dict[str, Any]:
         }
 
     for idx, p_str in enumerate(png_paths, start=1):
+        if only_set is not None and idx not in only_set and idx in prev_by_slide:
+            cached_ps = dict(prev_by_slide[idx])
+            per_slide.append(cached_ps)
+            if cached_ps.get("bottom_whitespace_warning"):
+                bottom_warn_slides.append(idx)
+            if cached_ps.get("border_clip_warning"):
+                border_warn_slides.append(idx)
+            continue
         p = Path(p_str)
         if not p.is_file():
             continue
@@ -309,7 +458,7 @@ def _audit_pdf_fonts_and_tofu(pdf_path: Path, pptx_declared_fonts: Optional[List
                             }
                         )
 
-    # Tofu / missing glyph check via PyMuPDF text extraction on exported PDF
+    # Generic tofu / missing glyph check via PyMuPDF + real TrueType/OpenType cmap inspection on EVERY font in the PDF
     try:
         import fitz  # type: ignore
 
@@ -318,16 +467,72 @@ def _audit_pdf_fonts_and_tofu(pdf_path: Path, pptx_declared_fonts: Optional[List
         total_tofu = 0
         total_cjk = 0
         tofu_pages: List[int] = []
+        missing_glyph_details: List[Dict[str, Any]] = []
+        pdf_font_cmap_cache: Dict[str, Optional[set]] = {}
+
+        def _cmap_for_pdf_font_name(raw_fnt: str) -> Optional[set]:
+            if raw_fnt in pdf_font_cmap_cache:
+                return pdf_font_cmap_cache[raw_fnt]
+            clean = raw_fnt.split("+", 1)[1] if "+" in raw_fnt else raw_fnt
+            low = clean.lower()
+            is_b = "bold" in low
+            is_i = "italic" in low or "oblique" in low
+            base = re.sub(r"[-_ ]?(?:bolditalic|boldoblique|bold|italic|oblique|regular|roman|mt|psmt)$", "", clean, flags=re.IGNORECASE).strip()
+            # Insert spaces in CamelCase PostScript names (e.g. DejaVuSerif -> DejaVu Serif) for fontconfig lookup
+            spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", base)
+            cmap_res: Optional[set] = None
+            for cand in (base, spaced, clean):
+                if not cand:
+                    continue
+                mfam, fpath = resolve_host_font_file(cand, bold=is_b, italic=is_i)
+                if mfam and fpath:
+                    c_norm = re.sub(r"[^a-z0-9]", "", base.lower())
+                    m_norm = re.sub(r"[^a-z0-9]", "", mfam.lower())
+                    # Only apply cmap audit when fontconfig matched the same font family (never compare against unrelated fallback)
+                    if c_norm and m_norm and (c_norm in m_norm or m_norm in c_norm):
+                        cmap_res = read_font_cmap_codepoints(fpath)
+                        break
+            pdf_font_cmap_cache[raw_fnt] = cmap_res
+            return cmap_res
+
         with fitz.open(str(pdf_path)) as doc:
             for idx, page in enumerate(doc, start=1):
                 txt = page.get_text("text") or ""
                 hits = len(tofu_re.findall(txt))
+                # Generic cmap missing-glyph audit across ALL spans and ALL fonts on the page
+                try:
+                    pdict = page.get_text("dict") or {}
+                    for blk in pdict.get("blocks", []):
+                        for ln in blk.get("lines", []):
+                            for sp in ln.get("spans", []):
+                                fnt = str(sp.get("font") or "")
+                                stx = str(sp.get("text") or "")
+                                if not fnt or not stx:
+                                    continue
+                                cmap = _cmap_for_pdf_font_name(fnt)
+                                if cmap is None:
+                                    continue
+                                bad_chars = [ch for ch in stx if not ch.isspace() and ord(ch) >= 0x20 and ord(ch) not in cmap]
+                                if bad_chars:
+                                    hits += len(bad_chars)
+                                    if len(missing_glyph_details) < 12:
+                                        missing_glyph_details.append(
+                                            {
+                                                "page": idx,
+                                                "font": fnt,
+                                                "missing_chars": "".join(dict.fromkeys(bad_chars))[:12],
+                                                "count": len(bad_chars),
+                                            }
+                                        )
+                except Exception:
+                    pass
                 if hits > 0:
                     total_tofu += hits
                     tofu_pages.append(idx)
                 total_cjk += len(cjk_re.findall(txt))
         audit["tofu_or_replacement_glyph_count"] = total_tofu
         audit["tofu_pages"] = tofu_pages
+        audit["missing_glyph_details"] = missing_glyph_details
         audit["cjk_chars_in_pdf"] = total_cjk
     except Exception:
         pass
@@ -337,15 +542,21 @@ def _audit_pdf_fonts_and_tofu(pdf_path: Path, pptx_declared_fonts: Optional[List
 
 def _audit_rendered_pdf_layout(
     pdf_path: Path,
-    min_body_pt: float = 13.8,
-    min_source_pt: float = 11.8,
+    min_body_pt: float = _MIN_BODY_PT_RULE,
+    min_source_pt: float = _MIN_SOURCE_PT_RULE,
+    png_paths: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Render-driven PyMuPDF layout audit on exported PDF: real text overlaps, table-expansion collisions, OOB, and <14pt spans."""
+    """Render-driven PyMuPDF layout & contrast audit on exported PDF: text/image/table overlaps, contrast (<4.5:1), tight gaps (<4pt), OOB, and <14pt spans."""
     empty_res: Dict[str, Any] = {
         "available": False,
         "per_slide": [],
         "overlap_slides": [],
         "total_overlaps": 0,
+        "image_overlap_count": 0,
+        "low_contrast_slides": [],
+        "total_low_contrast_spans": 0,
+        "tight_spacing_slides": [],
+        "total_tight_gaps": 0,
         "oob_slides": [],
         "sub_threshold_font_slides": [],
         "total_sub_threshold_elements": 0,
@@ -359,16 +570,26 @@ def _audit_rendered_pdf_layout(
 
     per_slide: List[Dict[str, Any]] = []
     overlap_slides: List[int] = []
+    low_contrast_slides: List[int] = []
+    tight_spacing_slides: List[int] = []
     oob_slides: List[int] = []
     sub_font_slides: List[int] = []
     total_overlaps = 0
+    total_image_overlaps = 0
+    total_low_contrast = 0
+    total_tight_gaps = 0
     total_sub_elements = 0
 
     try:
         with fitz.open(str(pdf_path)) as doc:
             for p_idx, page in enumerate(doc, start=1):
                 pw, ph = float(page.rect.width), float(page.rect.height)
-                # 1. Detect filled table-cell rectangles via page.get_drawings() -> cluster into table regions
+                # Lazy-load PNG pixel array ONLY when a text span misses PDF vector filled_rects
+                png_state: Dict[str, Any] = {"loaded": False, "arr": None, "h": 0, "w": 0}
+                page_png_path = Path(png_paths[p_idx - 1]) if (png_paths and p_idx - 1 < len(png_paths)) else None
+
+                # 1. Inspect drawings for (a) z-order filled rects (contrast check) and (b) table cells
+                filled_rects: List[Tuple[float, float, float, float, Tuple[int, int, int]]] = []
                 cell_rects: List[Tuple[float, float, float, float]] = []
                 try:
                     for drw in page.get_drawings():
@@ -376,16 +597,46 @@ def _audit_rendered_pdf_layout(
                         if not r:
                             continue
                         rw, rh = r.width, r.height
+                        fill_val = drw.get("fill")
+                        if fill_val is not None and isinstance(fill_val, (tuple, list)) and len(fill_val) >= 3 and rw >= 12.0 and rh >= 8.0:
+                            f_rgb = (
+                                max(0, min(255, int(round(float(fill_val[0]) * 255)))),
+                                max(0, min(255, int(round(float(fill_val[1]) * 255)))),
+                                max(0, min(255, int(round(float(fill_val[2]) * 255)))),
+                            )
+                            filled_rects.append((r.x0, r.y0, r.x1, r.y1, f_rgb))
                         if rw < 35.0 or rh < 14.0:
                             continue
-                        # Skip full-slide background and top title header banners
+                        # Skip full-slide background and top title header banners for table detection
                         if rw > pw * 0.92 and rh > ph * 0.85:
                             continue
                         if r.y1 < ph * 0.20 and rw > pw * 0.85:
                             continue
-                        if drw.get("fill") is not None or drw.get("color") is not None:
+                        if fill_val is not None or drw.get("color") is not None:
                             if rw < pw * 0.90 and rh < ph * 0.35:
                                 cell_rects.append((r.x0, r.y0, r.x1, r.y1))
+                except Exception:
+                    pass
+
+                # 1b. Extract rendered embedded figure image bboxes (skip full-slide backgrounds, tiny logos, & LibreOffice 1-channel shape shadow masks)
+                image_rects: List[Tuple[float, float, float, float]] = []
+                try:
+                    for im_info in page.get_image_info(xrefs=True) or []:
+                        bb = im_info.get("bbox")
+                        if not bb or len(bb) < 4:
+                            continue
+                        ix0, iy0, ix1, iy1 = float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])
+                        iw, ih = ix1 - ix0, iy1 - iy0
+                        if iw < 45.0 or ih < 45.0:
+                            continue
+                        if iw > pw * 0.90 and ih > ph * 0.85:
+                            continue
+                        # Skip LibreOffice 1-channel grayscale drop-shadow / AutoShape fill masks (banner strips or flat masks)
+                        if im_info.get("colorspace") == 1 and (ih < 75.0 or (iw / max(ih, 1.0)) > 6.5):
+                            continue
+                        # Deduplicate near-identical image rects
+                        if not any(abs(ix0 - e[0]) < 2.0 and abs(iy0 - e[1]) < 2.0 and abs(ix1 - e[2]) < 2.0 and abs(iy1 - e[3]) < 2.0 for e in image_rects):
+                            image_rects.append((ix0, iy0, ix1, iy1))
                 except Exception:
                     pass
 
@@ -420,11 +671,55 @@ def _audit_rendered_pdf_layout(
                         if (tx1 - tx0) > pw * 0.35 and (ty1 - ty0) > 45.0:
                             table_regions.append((tx0, ty0, tx1, ty1))
 
-                # 2. Extract real rendered text blocks, line bboxes, and font sizes
+                def _estimate_bg_rgb_at(sx0: float, sy0: float, sx1: float, sy1: float, fg_rgb: Tuple[int, int, int]) -> Tuple[int, int, int]:
+                    cx_s, cy_s = (sx0 + sx1) / 2.0, (sy0 + sy1) / 2.0
+                    bg: Optional[Tuple[int, int, int]] = None
+                    for fx0, fy0, fx1, fy1, frgb in filled_rects:
+                        if fx0 <= cx_s <= fx1 and fy0 <= cy_s <= fy1:
+                            bg = frgb
+                    if bg is not None:
+                        return bg
+                    if not png_state["loaded"] and page_png_path is not None:
+                        png_state["loaded"] = True
+                        try:
+                            from PIL import Image
+                            import numpy as np
+
+                            if page_png_path.is_file():
+                                with Image.open(page_png_path) as im:
+                                    arr = np.asarray(im.convert("RGB"), dtype=np.int16)
+                                    png_state["arr"] = arr
+                                    png_state["h"], png_state["w"] = arr.shape[:2]
+                        except Exception:
+                            png_state["arr"] = None
+                    png_arr = png_state["arr"]
+                    png_h, png_w = png_state["h"], png_state["w"]
+                    if png_arr is not None and pw > 1.0 and ph > 1.0:
+                        try:
+                            import numpy as np
+
+                            px0 = max(0, int(round((sx0 / pw) * png_w)) - 2)
+                            py0 = max(0, int(round((sy0 / ph) * png_h)) - 2)
+                            px1 = min(png_w, int(round((sx1 / pw) * png_w)) + 2)
+                            py1 = min(png_h, int(round((sy1 / ph) * png_h)) + 2)
+                            if px1 > px0 and py1 > py0:
+                                patch = png_arr[py0:py1, px0:px1, :].reshape(-1, 3)
+                                fg_vec = np.array(fg_rgb, dtype=np.int16)
+                                dist = np.abs(patch - fg_vec).sum(axis=1)
+                                bg_px = patch[dist > 45]
+                                if len(bg_px) >= 4:
+                                    med = np.median(bg_px, axis=0)
+                                    return (int(med[0]), int(med[1]), int(med[2]))
+                        except Exception:
+                            pass
+                    return (255, 255, 255)
+
+                # 2. Extract real rendered text blocks, line bboxes, font sizes, and WCAG contrast
                 pdict = page.get_text("dict")
                 blocks_info: List[Dict[str, Any]] = []
                 oob_here: List[Dict[str, Any]] = []
                 sub_fonts_here: List[Dict[str, Any]] = []
+                low_contrast_here: List[Dict[str, Any]] = []
 
                 for blk in pdict.get("blocks", []):
                     if blk.get("type") != 0:
@@ -454,8 +749,12 @@ def _audit_rendered_pdf_layout(
                         continue
                     full_txt = " ".join(b_texts).strip()
 
-                    # Skip static template slide-master footer banners pinned to the extreme bottom edge (y0 > 94.5% of page height)
-                    is_master_footer = y0 > ph * 0.942 and (y1 - y0) < 26.0 and not full_txt.startswith("Source:")
+                    # Skip static template slide-master footer banners & master slide-number placeholders pinned near the bottom edge
+                    is_template_slide_num = bool(re.match(r"^\d+$", full_txt)) and y0 > ph * 0.88 and (y1 - y0) < 26.0
+                    is_master_footer = (
+                        (y0 > ph * 0.942 and (y1 - y0) < 26.0 and not full_txt.startswith("Source:"))
+                        or is_template_slide_num
+                    )
                     # Classify Source line / slide number vs readable content (body, table, caption, metric strip, equation)
                     is_source_or_footer = (
                         full_txt.startswith("Source:")
@@ -464,18 +763,39 @@ def _audit_rendered_pdf_layout(
                     )
                     floor_pt = min_source_pt if is_source_or_footer else min_body_pt
 
-                    # Second pass: inspect span font sizes (ignoring native sub/superscript sibling spans!)
+                    # Second pass: inspect span font sizes & WCAG 2.1 text-vs-fill contrast
                     block_min_real_pt: Optional[float] = None
+                    block_max_real_pt: float = 0.0
+                    block_low_cr_reported = False
                     for ln in lines:
                         spans = [sp for sp in (ln.get("spans") or []) if (sp.get("text") or "").strip()]
                         if not spans:
                             continue
                         line_max_pt = max(float(sp.get("size") or 0.0) for sp in spans)
+                        block_max_real_pt = max(block_max_real_pt, line_max_pt)
                         for sp in spans:
                             stxt = (sp.get("text") or "").strip()
                             sz = float(sp.get("size") or 0.0)
                             if sz <= 0.5:
                                 continue
+                            # Contrast check (skip master footer & 1-char bullets/punctuation)
+                            if not is_master_footer and not block_low_cr_reported and len(stxt) >= 2 and "color" in sp:
+                                c_int = int(sp.get("color") or 0)
+                                fg_rgb = ((c_int >> 16) & 0xFF, (c_int >> 8) & 0xFF, c_int & 0xFF)
+                                sbb = sp.get("bbox") or (x0, y0, x1, y1)
+                                bg_rgb = _estimate_bg_rgb_at(float(sbb[0]), float(sbb[1]), float(sbb[2]), float(sbb[3]), fg_rgb)
+                                cr = contrast_ratio(fg_rgb, bg_rgb)
+                                if cr < 4.5:
+                                    low_contrast_here.append(
+                                        {
+                                            "contrast_ratio": cr,
+                                            "fg_rgb": list(fg_rgb),
+                                            "bg_rgb": list(bg_rgb),
+                                            "text_preview": full_txt[:70],
+                                            "bbox": [round(float(sbb[0]), 1), round(float(sbb[1]), 1), round(float(sbb[2]), 1), round(float(sbb[3]), 1)],
+                                        }
+                                    )
+                                    block_low_cr_reported = True
                             # Skip legitimate sub/superscript runs scaled ~55-75% by LibreOffice alongside a >=13.5pt sibling
                             if (
                                 len(spans) >= 2
@@ -487,12 +807,12 @@ def _audit_rendered_pdf_layout(
                             if block_min_real_pt is None or sz < block_min_real_pt:
                                 block_min_real_pt = sz
 
-                    # Skip standalone wrapped native subscript/superscript fragment blocks (<=4 chars, e.g. '29' from OA^{3+}_{29})
+                    # Skip standalone wrapped native subscript/superscript fragment blocks (<=6 chars, e.g. '29' or '1→i')
                     is_wrapped_script_frag = (
                         block_min_real_pt is not None
-                        and 7.5 <= block_min_real_pt <= 11.5
-                        and len(full_txt) <= 4
-                        and (x1 - x0) < 28.0
+                        and 7.0 <= block_min_real_pt <= 11.8
+                        and len(full_txt) <= 6
+                        and (x1 - x0) < 42.0
                         and y0 < ph * 0.88
                     )
                     if not is_master_footer and not is_wrapped_script_frag and block_min_real_pt is not None and block_min_real_pt < floor_pt:
@@ -531,63 +851,145 @@ def _audit_rendered_pdf_layout(
                             "text": full_txt,
                             "in_table_idx": in_table_idx,
                             "is_source_or_footer": is_source_or_footer,
+                            "is_master_footer": is_master_footer,
+                            "max_pt": round(block_max_real_pt, 1),
                         }
                     )
 
-                # 3. Detect real rendered overlaps (line-level between distinct blocks AND non-table text vs table regions)
+                # 3. Detect real rendered overlaps: text-text, image-text, image-table, and text/caption-table
                 overlaps_here: List[Dict[str, Any]] = []
+                tight_gaps_here: List[Dict[str, Any]] = []
                 for i in range(len(blocks_info)):
                     bi = blocks_info[i]
                     for j in range(i + 1, len(blocks_info)):
                         bj = blocks_info[j]
-                        # Quick block-level filter
                         ax0, ay0, ax1, ay1 = bi["bbox"]
                         bx0, by0, bx1, by1 = bj["bbox"]
                         ix = max(0.0, min(ax1, bx1) - max(ax0, bx0))
                         iy = max(0.0, min(ay1, by1) - max(ay0, by0))
-                        if ix * iy <= 60.0 or iy <= 4.0 or ix <= 8.0:
+                        if ix > 6.0 and iy > 1.0 and ix * iy > 20.0:
+                            # Verify actual line-to-line ink collision (>1.0pt vertical, >6.0pt horizontal, >20 sq pt)
+                            max_line_ov = 0.0
+                            max_liy = 0.0
+                            for lx0a, ly0a, lx1a, ly1a, _ in bi["lines"]:
+                                for lx0b, ly0b, lx1b, ly1b, _ in bj["lines"]:
+                                    lix = max(0.0, min(lx1a, lx1b) - max(lx0a, lx0b))
+                                    liy = max(0.0, min(ly1a, ly1b) - max(ly0a, ly0b))
+                                    if liy > 1.0 and lix > 6.0 and (lix * liy) > 20.0:
+                                        max_line_ov = max(max_line_ov, lix * liy)
+                                        max_liy = max(max_liy, liy)
+                            if max_line_ov > 20.0:
+                                overlaps_here.append(
+                                    {
+                                        "kind": "text_text_overlap",
+                                        "overlap_sq_pt": round(max_line_ov, 1),
+                                        "vertical_overlap_pt": round(max_liy, 1),
+                                        "text_a": bi["text"][:60],
+                                        "text_b": bj["text"][:60],
+                                    }
+                                )
+                                continue
+                        # Tight spacing warning (<4.0pt vertical gap) between distinct layout zones
+                        if ix > 12.0 and iy <= 1.0 and not (bi["is_master_footer"] or bj["is_master_footer"]):
+                            v_gap = max(by0 - ay1, ay0 - by1)
+                            distinct_zones = (
+                                (bi["is_source_or_footer"] != bj["is_source_or_footer"])
+                                or (bi["in_table_idx"] != bj["in_table_idx"])
+                                or (abs(bi["max_pt"] - bj["max_pt"]) >= 4.0)
+                            )
+                            if distinct_zones and 0.0 <= v_gap < 4.0:
+                                tight_gaps_here.append(
+                                    {
+                                        "kind": "tight_vertical_gap",
+                                        "gap_pt": round(v_gap, 1),
+                                        "text_a": bi["text"][:60],
+                                        "text_b": bj["text"][:60],
+                                    }
+                                )
+
+                # 3b. Image vs Text overlap check (catches figures covering body bullets, titles, or captions!)
+                for img_i, (mx0, my0, mx1, my1) in enumerate(image_rects):
+                    for bi in blocks_info:
+                        if bi["is_master_footer"]:
                             continue
-                        # Verify actual line-to-line ink collision (eliminates empty-corner bbox false positives)
-                        max_line_ov = 0.0
-                        for lx0a, ly0a, lx1a, ly1a, _ in bi["lines"]:
-                            for lx0b, ly0b, lx1b, ly1b, _ in bj["lines"]:
-                                lix = max(0.0, min(lx1a, lx1b) - max(lx0a, lx0b))
-                                liy = max(0.0, min(ly1a, ly1b) - max(ly0a, ly0b))
-                                if liy > 3.5 and lix > 6.0:
-                                    max_line_ov = max(max_line_ov, lix * liy)
-                        if max_line_ov > 60.0:
+                        max_ov = 0.0
+                        max_iy = 0.0
+                        for lx0, ly0, lx1, ly1, _ in bi["lines"]:
+                            ox = max(0.0, min(lx1, mx1) - max(lx0, mx0))
+                            oy = max(0.0, min(ly1, my1) - max(ly0, my0))
+                            if ox > 4.0 and oy > 1.5 and (ox * oy) > 16.0:
+                                max_ov = max(max_ov, ox * oy)
+                                max_iy = max(max_iy, oy)
+                        if max_ov > 16.0:
                             overlaps_here.append(
                                 {
-                                    "kind": "text_text_overlap",
-                                    "overlap_sq_pt": round(max_line_ov, 1),
-                                    "text_a": bi["text"][:60],
-                                    "text_b": bj["text"][:60],
+                                    "kind": "image_text_overlap",
+                                    "image_index": img_i,
+                                    "overlap_sq_pt": round(max_ov, 1),
+                                    "vertical_overlap_pt": round(max_iy, 1),
+                                    "text": bi["text"][:70],
+                                    "text_bbox": [round(v, 1) for v in bi["bbox"]],
+                                    "image_bbox": [round(mx0, 1), round(my0, 1), round(mx1, 1), round(my1, 1)],
                                 }
                             )
+                            total_image_overlaps += 1
 
-                # Check non-table text blocks colliding with LibreOffice-expanded table region boundaries
+                    # Image vs Table overlap check
+                    for ti, (tx0, ty0, tx1, ty1) in enumerate(table_regions):
+                        ox = max(0.0, min(mx1, tx1) - max(mx0, tx0))
+                        oy = max(0.0, min(my1, ty1) - max(my0, ty0))
+                        if ox > 6.0 and oy > 2.0 and (ox * oy) > 25.0:
+                            overlaps_here.append(
+                                {
+                                    "kind": "image_table_overlap",
+                                    "image_index": img_i,
+                                    "table_index": ti,
+                                    "overlap_sq_pt": round(ox * oy, 1),
+                                }
+                            )
+                            total_image_overlaps += 1
+
+                # 3c. Check non-table text/caption blocks colliding with or crowding LibreOffice-expanded table region boundaries
                 for bi in blocks_info:
-                    if bi["in_table_idx"] is not None:
+                    if bi["in_table_idx"] is not None or bi["is_master_footer"]:
                         continue
                     ax0, ay0, ax1, ay1 = bi["bbox"]
                     for ti, (tx0, ty0, tx1, ty1) in enumerate(table_regions):
                         ix = max(0.0, min(ax1, tx1) - max(ax0, tx0))
                         iy = max(0.0, min(ay1, ty1) - max(ay0, ty0))
-                        if ix * iy > 60.0 and iy > 4.0 and ix > 12.0:
+                        if ix * iy > 16.0 and iy > 1.0 and ix > 8.0:
                             overlaps_here.append(
                                 {
                                     "kind": "text_collides_with_table",
                                     "overlap_sq_pt": round(ix * iy, 1),
+                                    "vertical_overlap_pt": round(iy, 1),
                                     "table_index": ti,
                                     "text": bi["text"][:70],
                                     "text_bbox": [round(ax0, 1), round(ay0, 1), round(ax1, 1), round(ay1, 1)],
                                     "table_bbox": [round(tx0, 1), round(ty0, 1), round(tx1, 1), round(ty1, 1)],
                                 }
                             )
+                        elif ix > 12.0 and iy <= 1.0:
+                            v_gap = max(ty0 - ay1, ay0 - ty1)
+                            if 0.0 <= v_gap < 4.0:
+                                tight_gaps_here.append(
+                                    {
+                                        "kind": "tight_table_gap",
+                                        "gap_pt": round(v_gap, 1),
+                                        "table_index": ti,
+                                        "text": bi["text"][:70],
+                                    }
+                                )
 
                 if overlaps_here:
                     overlap_slides.append(p_idx)
                     total_overlaps += len(overlaps_here)
+                if low_contrast_here:
+                    low_contrast_slides.append(p_idx)
+                    total_low_contrast += len(low_contrast_here)
+                if tight_gaps_here:
+                    tight_spacing_slides.append(p_idx)
+                    total_tight_gaps += len(tight_gaps_here)
                 if oob_here:
                     oob_slides.append(p_idx)
                 if sub_fonts_here:
@@ -598,7 +1000,10 @@ def _audit_rendered_pdf_layout(
                     {
                         "slide_number": p_idx,
                         "table_regions_count": len(table_regions),
+                        "image_regions_count": len(image_rects),
                         "rendered_overlaps": overlaps_here,
+                        "low_contrast_spans": low_contrast_here,
+                        "tight_spacing_warnings": tight_gaps_here,
                         "out_of_bounds_blocks": oob_here,
                         "sub_threshold_font_elements": sub_fonts_here,
                     }
@@ -611,6 +1016,11 @@ def _audit_rendered_pdf_layout(
         "per_slide": per_slide,
         "overlap_slides": overlap_slides,
         "total_overlaps": total_overlaps,
+        "image_overlap_count": total_image_overlaps,
+        "low_contrast_slides": low_contrast_slides,
+        "total_low_contrast_spans": total_low_contrast,
+        "tight_spacing_slides": tight_spacing_slides,
+        "total_tight_gaps": total_tight_gaps,
         "oob_slides": oob_slides,
         "sub_threshold_font_slides": sub_font_slides,
         "total_sub_threshold_elements": total_sub_elements,
@@ -623,13 +1033,48 @@ def render_and_record(
     output_dir: Path,
     dpi: int = 100,
     timeout_sec: int = 90,
+    lo_profile_dir: Optional[Path] = None,
+    changed_pages: Optional[List[int]] = None,
+    prev_png_dir: Optional[Path] = None,
+    prev_render_record: Optional[Dict[str, Any]] = None,
+    skip_pngs: bool = False,
+    reuse_pdf_if_visual_unchanged: bool = False,
+    env_caps: Optional[Dict[str, Any]] = None,
+    build_report: Optional[Dict[str, Any]] = None,
+    val_report: Optional[Dict[str, Any]] = None,
+    ev_index: Optional[Dict[str, Any]] = None,
+    timing_out: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
-    env_caps = read_json(work_dir / "env_capabilities.json") if (work_dir / "env_capabilities.json").is_file() else {}
-    build_report = read_json(work_dir / "build_report.json") if (work_dir / "build_report.json").is_file() else {}
-    val_report = read_json(work_dir / "validation_report.json") if (work_dir / "validation_report.json").is_file() else {}
+    t_render_start = time.monotonic()
+    timings: Dict[str, float] = timing_out if timing_out is not None else {}
+    env_caps = env_caps if env_caps is not None else (read_json(work_dir / "env_capabilities.json") if (work_dir / "env_capabilities.json").is_file() else {})
+    build_report = build_report if build_report is not None else (read_json(work_dir / "build_report.json") if (work_dir / "build_report.json").is_file() else {})
+    val_report = val_report if val_report is not None else (read_json(work_dir / "validation_report.json") if (work_dir / "validation_report.json").is_file() else {})
+    ev_index = ev_index if ev_index is not None else (read_json(work_dir / "evidence_index.json") if (work_dir / "evidence_index.json").is_file() else {})
+
+    input_hashes: Dict[str, Any] = {}
+    if ev_index.get("source_pdf"):
+        sp_p = Path(ev_index["source_pdf"])
+        input_hashes["source_pdf"] = {
+            "path": str(sp_p),
+            "sha256": ev_index.get("source_sha256") or (sha256_file(sp_p) if sp_p.is_file() else None),
+        }
+    if build_report.get("template_used"):
+        tp_p = Path(build_report["template_used"])
+        input_hashes["template"] = {
+            "path": str(tp_p),
+            "sha256": sha256_file(tp_p) if tp_p.is_file() else None,
+        }
+    if build_report.get("starting_deck_used"):
+        sd_p = Path(build_report["starting_deck_used"])
+        input_hashes["starting_deck"] = {
+            "path": str(sd_p),
+            "sha256": sha256_file(sd_p) if sd_p.is_file() else None,
+        }
 
     record: Dict[str, Any] = {
         "rendered_at": utc_now_iso(),
+        "input_hashes": input_hashes,
         "pptx_path": str(pptx_path) if pptx_path else None,
         "pptx_sha256": sha256_file(pptx_path) if pptx_path and pptx_path.is_file() else None,
         "render_status": "unavailable",
@@ -639,7 +1084,9 @@ def render_and_record(
         "pptx_slide_count": build_report.get("slide_count"),
         "png_dir": None,
         "png_paths": [],
+        "png_sha256s": {},
         "contact_sheet_path": None,
+        "contact_sheet_sha256": None,
         "page_count_matches_slides": None,
         "rendered_pixel_audit": None,
         "rendered_pdf_layout_audit": None,
@@ -656,21 +1103,77 @@ def render_and_record(
             "template_used": build_report.get("template_used"),
             "starting_deck_used": build_report.get("starting_deck_used"),
             "build_mode": build_report.get("mode"),
+            "font_mapping": build_report.get("font_mapping"),
             "font_audit": val_report.get("font_check"),
         },
     }
 
     if not pptx_path or not pptx_path.is_file():
         record["issues"].append("No PPTX file available to render (possibly fallback Markdown/HTML mode).")
+        timings["total_render_s"] = round(time.monotonic() - t_render_start, 2)
         return record
+
+    expected_slides = build_report.get("slide_count")
+    expected_pdf = output_dir / f"{pptx_path.stem}.pdf"
+
+    # Fast reuse path: when visual content of EVERY slide is unchanged (e.g. only speaker notes / deck_meta arc edited),
+    # copy the verified prior PDF, PNGs, contact sheet, and render audits without re-running soffice/pdftoppm!
+    if (
+        reuse_pdf_if_visual_unchanged
+        and changed_pages is not None
+        and len(changed_pages) == 0
+        and isinstance(prev_render_record, dict)
+        and prev_render_record.get("render_status") == "ok"
+        and prev_render_record.get("pdf_path")
+    ):
+        prev_pdf = Path(str(prev_render_record["pdf_path"]))
+        prev_pages = prev_render_record.get("pdf_page_count")
+        if prev_pdf.is_file() and prev_pdf.stat().st_size > 0 and (expected_slides is None or prev_pages == expected_slides):
+            shutil.copy2(prev_pdf, expected_pdf)
+            record["pdf_path"] = str(expected_pdf)
+            record["pdf_sha256"] = prev_render_record.get("pdf_sha256") or sha256_file(expected_pdf)
+            record["pdf_page_count"] = prev_pages
+            record["page_count_matches_slides"] = (prev_pages == expected_slides) if expected_slides is not None else True
+            record["pdf_font_and_tofu_audit"] = prev_render_record.get("pdf_font_and_tofu_audit")
+            record["rendered_pdf_layout_audit"] = prev_render_record.get("rendered_pdf_layout_audit")
+            record["rendered_pixel_audit"] = prev_render_record.get("rendered_pixel_audit")
+            record["render_status"] = "ok"
+            record["reused_full_render"] = True
+            if prev_png_dir and prev_png_dir.is_dir():
+                png_dir = output_dir / "previews"
+                png_dir.mkdir(parents=True, exist_ok=True)
+                copied_pngs: List[str] = []
+                for idx in range(1, int(prev_pages or 0) + 1):
+                    src_p = prev_png_dir / f"slide_{idx:02d}.png"
+                    if src_p.is_file():
+                        dst_p = png_dir / f"slide_{idx:02d}.png"
+                        shutil.copy2(src_p, dst_p)
+                        copied_pngs.append(str(dst_p))
+                if copied_pngs:
+                    record["png_dir"] = str(png_dir)
+                    record["png_paths"] = copied_pngs
+                    record["png_sha256s"] = dict(prev_render_record.get("png_sha256s") or {})
+                    record["png_backend"] = "cached"
+                    record["png_dpi"] = prev_render_record.get("png_dpi") or dpi
+                prev_cs = prev_png_dir / "contact_sheet.png"
+                if prev_cs.is_file():
+                    dst_cs = png_dir / "contact_sheet.png"
+                    shutil.copy2(prev_cs, dst_cs)
+                    record["contact_sheet_path"] = str(dst_cs)
+                    record["contact_sheet_sha256"] = prev_render_record.get("contact_sheet_sha256")
+            timings["soffice_pdf_s"] = 0.0
+            timings["pdftoppm_png_s"] = 0.0
+            timings["total_render_s"] = round(time.monotonic() - t_render_start, 2)
+            return record
 
     soffice = shutil.which("soffice") or shutil.which("libreoffice")
     if not soffice:
         record["render_status"] = "unavailable"
         record["issues"].append("LibreOffice (soffice) is not installed; cannot render PDF/PNG previews.")
+        timings["total_render_s"] = round(time.monotonic() - t_render_start, 2)
         return record
 
-    lo_profile = (work_dir / "lo_profile").resolve()
+    lo_profile = (lo_profile_dir or (work_dir / "lo_profile")).resolve()
     lo_profile.mkdir(parents=True, exist_ok=True)
     # Anti-hang headless LibreOffice environment (SAL_USE_VCLPLUGIN=svp avoids X11/OpenGL/dbus stalls)
     lo_env = dict(os.environ)
@@ -690,7 +1193,9 @@ def render_and_record(
         str(output_dir),
         str(pptx_path),
     ]
+    t_lo0 = time.monotonic()
     rc, out, err = run_cmd(cmd, timeout=timeout_sec, env=lo_env)
+    timings["soffice_pdf_s"] = round(time.monotonic() - t_lo0, 2)
 
     # Clean up any LibreOffice lock or temp leftovers in output_dir
     for junk in list(output_dir.glob(".~lock.*")) + list(output_dir.glob("lu*.tmp")):
@@ -699,14 +1204,13 @@ def render_and_record(
         except Exception:
             pass
 
-    expected_pdf = output_dir / f"{pptx_path.stem}.pdf"
     if rc != 0 or not expected_pdf.is_file() or expected_pdf.stat().st_size == 0:
         record["render_status"] = "failed"
         record["issues"].append(f"soffice PDF export failed (rc={rc}): {(err or out).strip()[:400]}")
+        timings["total_render_s"] = round(time.monotonic() - t_render_start, 2)
         return record
 
     pdf_pages = _count_pdf_pages(expected_pdf)
-    expected_slides = build_report.get("slide_count")
     record["pdf_path"] = str(expected_pdf)
     record["pdf_sha256"] = sha256_file(expected_pdf)
     record["pdf_page_count"] = pdf_pages
@@ -716,18 +1220,90 @@ def render_and_record(
             record["issues"].append(f"Rendered PDF page count ({pdf_pages}) != PPTX slide count ({expected_slides}).")
 
     # Audit PDF font embedding, substitutions, and tofu/missing glyphs
+    t_fnt0 = time.monotonic()
     declared_fonts = (val_report.get("font_check") or {}).get("declared_fonts")
     if not declared_fonts and (work_dir / "template_profile.json").is_file():
         tp = read_json(work_dir / "template_profile.json")
         declared_fonts = tp.get("theme_fonts") or None
     pdf_audit = _audit_pdf_fonts_and_tofu(expected_pdf, pptx_declared_fonts=declared_fonts)
     record["pdf_font_and_tofu_audit"] = pdf_audit
+    timings["pdf_font_tofu_audit_s"] = round(time.monotonic() - t_fnt0, 2)
+
+    # Rasterize PNG previews (supports incremental changed-pages-only pdftoppm AND >=600s budget fast-path skipping optional PNGs)
+    png_dir = output_dir / "previews"
+    if skip_pngs:
+        record["render_status"] = "ok"
+        record["optional_steps_skipped"] = ["per_slide_hd_png", "contact_sheet"]
+        record["rendered_pixel_audit"] = (prev_render_record or {}).get("rendered_pixel_audit")
+        timings["pdftoppm_png_s"] = 0.0
+        timings["contact_sheet_s"] = 0.0
+        timings["pixel_audit_s"] = 0.0
+    else:
+        t_png0 = time.monotonic()
+        png_res = _render_pdf_to_pngs(
+            expected_pdf,
+            png_dir,
+            dpi=dpi,
+            changed_pages=changed_pages,
+            prev_png_dir=prev_png_dir,
+            total_pages=pdf_pages,
+        )
+        timings["pdftoppm_png_s"] = round(time.monotonic() - t_png0, 2)
+        if png_res["status"] == "ok" and png_res["png_paths"]:
+            record["render_status"] = "ok"
+            record["png_dir"] = str(png_dir)
+            record["png_paths"] = png_res["png_paths"]
+            prev_hashes = (prev_render_record or {}).get("png_sha256s") or {}
+            reused_set = set(png_res.get("reused_pages") or [])
+            png_hashes: Dict[str, Optional[str]] = {}
+            for idx_p, p_str in enumerate(png_res["png_paths"], start=1):
+                pp = Path(p_str)
+                if idx_p in reused_set and pp.name in prev_hashes:
+                    png_hashes[pp.name] = prev_hashes[pp.name]
+                elif pp.is_file():
+                    png_hashes[pp.name] = sha256_file(pp)
+            record["png_sha256s"] = png_hashes
+            record["png_backend"] = png_res["backend"]
+            record["png_dpi"] = dpi
+            record["png_rendered_pages"] = png_res.get("rendered_pages", [])
+            record["png_reused_pages"] = png_res.get("reused_pages", [])
+
+            t_cs0 = time.monotonic()
+            cs_path = _build_contact_sheet(png_res["png_paths"], png_dir / "contact_sheet.png", cols=3)
+            record["contact_sheet_path"] = cs_path
+            record["contact_sheet_sha256"] = sha256_file(Path(cs_path)) if cs_path and Path(cs_path).is_file() else None
+            timings["contact_sheet_s"] = round(time.monotonic() - t_cs0, 2)
+
+            t_px0 = time.monotonic()
+            px_audit = _audit_rendered_pngs(
+                png_res["png_paths"],
+                only_pages=png_res.get("rendered_pages") if reused_set else None,
+                prev_audit=(prev_render_record or {}).get("rendered_pixel_audit"),
+            )
+            record["rendered_pixel_audit"] = px_audit
+            timings["pixel_audit_s"] = round(time.monotonic() - t_px0, 2)
+        else:
+            record["render_status"] = "pdf_only"
+            record["issues"].append(f"PDF rendered, but PNG rasterization unavailable: {png_res.get('error')}")
+
+    t_lay0 = time.monotonic()
     min_body_floor = max(13.8, float(build_report.get("min_font_pt_enforced") or 14.0) - 0.2)
-    pdf_layout_audit = _audit_rendered_pdf_layout(expected_pdf, min_body_pt=min_body_floor, min_source_pt=11.8)
+    pdf_layout_audit = _audit_rendered_pdf_layout(
+        expected_pdf,
+        min_body_pt=min_body_floor,
+        min_source_pt=13.8,
+        png_paths=record.get("png_paths") or None,
+    )
     record["rendered_pdf_layout_audit"] = pdf_layout_audit
+    timings["pdf_layout_audit_s"] = round(time.monotonic() - t_lay0, 2)
+    timings["total_render_s"] = round(time.monotonic() - t_render_start, 2)
     if pdf_layout_audit.get("overlap_slides"):
         record["issues"].append(
-            f"Rendered PDF layout audit detected {pdf_layout_audit['total_overlaps']} overlap(s) on slide(s) {pdf_layout_audit['overlap_slides']}."
+            f"Rendered PDF layout audit detected {pdf_layout_audit['total_overlaps']} text/image/table overlap(s) on slide(s) {pdf_layout_audit['overlap_slides']}."
+        )
+    if pdf_layout_audit.get("low_contrast_slides"):
+        record["issues"].append(
+            f"Rendered contrast audit detected {pdf_layout_audit['total_low_contrast_spans']} low-contrast span(s) (<4.5:1) on slide(s) {pdf_layout_audit['low_contrast_slides']}."
         )
     if pdf_layout_audit.get("oob_slides"):
         record["issues"].append(
@@ -739,26 +1315,6 @@ def render_and_record(
         )
     if pdf_audit.get("unembedded_fonts"):
         record["issues"].append(f"Exported PDF has unembedded font(s): {pdf_audit['unembedded_fonts']}.")
-
-    png_dir = output_dir / "previews"
-    png_res = _render_pdf_to_pngs(expected_pdf, png_dir, dpi=dpi)
-    if png_res["status"] == "ok" and png_res["png_paths"]:
-        record["render_status"] = "ok"
-        record["png_dir"] = str(png_dir)
-        record["png_paths"] = png_res["png_paths"]
-        record["png_backend"] = png_res["backend"]
-        record["png_dpi"] = dpi
-
-        # Generate 3-column labeled contact sheet for 1-call full-deck visual QA
-        cs_path = _build_contact_sheet(png_res["png_paths"], png_dir / "contact_sheet.png", cols=3)
-        record["contact_sheet_path"] = cs_path
-
-        # Pixel-level audit (bottom-half whitespace + edge clipping)
-        px_audit = _audit_rendered_pngs(png_res["png_paths"])
-        record["rendered_pixel_audit"] = px_audit
-    else:
-        record["render_status"] = "pdf_only"
-        record["issues"].append(f"PDF rendered, but PNG rasterization unavailable: {png_res.get('error')}")
 
     return record
 

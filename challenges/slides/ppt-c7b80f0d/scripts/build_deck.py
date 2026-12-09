@@ -36,24 +36,35 @@ from typing import Any, Dict, List, Optional, Tuple
 from common import (
     emit_budget_heartbeat,
     estimate_box_overflow,
+    estimate_text_lines,
+    extract_formula_symbol_tokens,
     extract_ref_mentions,
+    find_fallback_font_for_char,
+    get_font_cmap,
     get_runtime_paths,
+    load_presentation_rules,
     parent_ref_id,
+    pick_high_contrast_text_rgb,
     read_json,
     sha256_file,
+    trim_complete_text,
     utc_now_iso,
     write_json,
 )
 
 
-MIN_TITLE_PT = 20.0
-MIN_CLAIM_PT = 14.0
-MIN_BODY_PT = 14.0
-MIN_TABLE_PT = 14.0
-MIN_CAPTION_PT = 14.0
-MIN_METRIC_STRIP_PT = 14.0
-MIN_SOURCE_PT = 12.0
-WIDE_FIGURE_AR = 1.65
+_RULES = load_presentation_rules()
+_TYPO_RULES = _RULES.get("typography_and_layout") or {}
+_FIG_RULES = _RULES.get("figure_layout_geometry") or {}
+
+MIN_TITLE_PT = float(_TYPO_RULES.get("min_title_font_pt", 20.0))
+MIN_CLAIM_PT = float(_TYPO_RULES.get("min_claim_font_pt", 14.0))
+MIN_BODY_PT = float(_TYPO_RULES.get("min_body_font_pt", 14.0))
+MIN_TABLE_PT = float(_TYPO_RULES.get("min_table_font_pt", 14.0))
+MIN_CAPTION_PT = float(_TYPO_RULES.get("min_caption_font_pt", 14.0))
+MIN_METRIC_STRIP_PT = float(_TYPO_RULES.get("min_caption_font_pt", 14.0))
+MIN_SOURCE_PT = float(_TYPO_RULES.get("min_source_font_pt", 14.0))
+WIDE_FIGURE_AR = float(_FIG_RULES.get("wide_aspect_ratio_threshold", 1.65))
 
 _CITATION_BAR_KW = (
     "citation",
@@ -139,12 +150,40 @@ def _resolve_template_font(
     env_caps: Optional[Dict[str, Any]],
     language: str = "en",
 ) -> Tuple[str, Dict[str, Any]]:
-    """Resolve the template's primary font to an installed host font (avoiding Arial/Calibri leaks)."""
+    """Inspect template theme major/minor fonts without hardcoding Linux fallbacks into editable PPTX runs.
+
+    Returns (preview_fallback_font, font_mapping). In template modes, editable PPTX placeholders leave
+    run.font.name = None (inheriting theme major/minor) and standalone shapes use '+mn-lt' so PowerPoint
+    preserves template typography verbatim while LibreOffice uses installed fallback fonts disclosed in
+    render_record.json and result.json -> uncertainty.
+    """
     installed_list = (env_caps or {}).get("installed_fonts") or []
     installed_map = {f.strip().lower(): f.strip() for f in installed_list if f and f.strip()}
 
+    major_font: Optional[str] = None
+    minor_font: Optional[str] = None
     seen_fonts: List[str] = []
-    # 1. Inspect existing slides / layouts / master runs
+
+    # 1. Inspect primary theme1.xml majorFont / minorFont first
+    if template_path and template_path.is_file():
+        try:
+            with zipfile.ZipFile(template_path, "r") as zf:
+                theme_names = sorted(n for n in zf.namelist() if n.startswith("ppt/theme/theme") and n.endswith(".xml"))
+                for name in theme_names[:1]:
+                    xml_t = zf.read(name).decode("utf-8", errors="ignore")
+                    m_maj = re.search(r"<a:majorFont>.*?<a:latin[^>]*\btypeface=\"([^\"]+)\"", xml_t, re.DOTALL)
+                    m_min = re.search(r"<a:minorFont>.*?<a:latin[^>]*\btypeface=\"([^\"]+)\"", xml_t, re.DOTALL)
+                    if m_maj and not m_maj.group(1).startswith("+"):
+                        major_font = m_maj.group(1).strip()
+                    if m_min and not m_min.group(1).startswith("+"):
+                        minor_font = m_min.group(1).strip()
+                    for fn in (major_font, minor_font):
+                        if fn and fn not in seen_fonts:
+                            seen_fonts.append(fn)
+        except Exception:
+            pass
+
+    # 2. Inspect master / layout / slide runs as secondary hints
     for container in [prs.slide_master] + list(prs.slide_layouts)[:6] + list(prs.slides)[:4]:
         try:
             for sh in container.shapes:
@@ -157,43 +196,26 @@ def _resolve_template_font(
         except Exception:
             pass
 
-    # 2. Inspect PPTX theme XML latin/ea fonts
-    if template_path and template_path.is_file():
-        try:
-            with zipfile.ZipFile(template_path, "r") as zf:
-                for name in zf.namelist():
-                    if name.startswith("ppt/theme/theme") and name.endswith(".xml"):
-                        xml_t = zf.read(name).decode("utf-8", errors="ignore")
-                        for m in re.finditer(r'<(?:a:)?(?:latin|ea)\b[^>]*\btypeface="([^"]+)"', xml_t):
-                            tf_name = m.group(1).strip()
-                            if tf_name and not tf_name.startswith("+") and tf_name not in seen_fonts:
-                                seen_fonts.append(tf_name)
-        except Exception:
-            pass
+    declared_primary = minor_font or major_font or (seen_fonts[0] if seen_fonts else None)
+    missing_theme_fonts = [
+        f for f in [major_font, minor_font] if f and f.lower() not in installed_map
+    ]
+    missing_theme_fonts = list(dict.fromkeys(missing_theme_fonts))
 
-    # Pick primary declared font (prefer non-Arial/Calibri if template declares another explicit font)
-    declared: Optional[str] = None
-    non_generic = [f for f in seen_fonts if f.lower() not in _GENERIC_MS_FONTS]
-    if non_generic:
-        declared = non_generic[0]
-    elif seen_fonts:
-        declared = seen_fonts[0]
+    if declared_primary and declared_primary.lower() in installed_map:
+        preview_font = installed_map[declared_primary.lower()]
+    else:
+        prefer_serif = bool(declared_primary and any(h in declared_primary.lower() for h in _SERIF_HINTS))
+        preview_font = _pick_safe_font(env_caps, language=language, prefer_serif=prefer_serif)
 
-    if declared and declared.lower() in installed_map and declared.lower() not in _GENERIC_MS_FONTS:
-        resolved = installed_map[declared.lower()]
-        return resolved, {
-            "declared": declared,
-            "resolved": resolved,
-            "substituted": False,
-            "template_fonts_seen": seen_fonts[:8],
-        }
-
-    prefer_serif = bool(declared and any(h in declared.lower() for h in _SERIF_HINTS))
-    resolved = _pick_safe_font(env_caps, language=language, prefer_serif=prefer_serif)
-    return resolved, {
-        "declared": declared or "(builtin)",
-        "resolved": resolved,
-        "substituted": bool(declared and declared.lower() != resolved.lower()),
+    return preview_font, {
+        "major_font": major_font,
+        "minor_font": minor_font,
+        "declared": declared_primary or "(builtin)",
+        "resolved": preview_font,
+        "pptx_strategy": "inherit_theme_fonts" if (major_font or minor_font) else "builtin_safe_font",
+        "substituted": bool(missing_theme_fonts),
+        "missing_theme_fonts": missing_theme_fonts,
         "template_fonts_seen": seen_fonts[:8],
     }
 
@@ -211,16 +233,22 @@ _LATEX_SYMBOLS = {
     r"\pm": "±", r"\mp": "∓", r"\times": "×", r"\cdot": "·", r"\le": "≤", r"\leq": "≤",
     r"\ge": "≥", r"\geq": "≥", r"\neq": "≠", r"\ne": "≠", r"\approx": "≈", r"\sim": "∼",
     r"\equiv": "≡", r"\to": "→", r"\rightarrow": "→", r"\leftarrow": "←",
-    r"\Rightarrow": "⇒", r"\infty": "∞", r"\partial": "∂", r"\nabla": "∇",
-    r"\propto": "∝", r"\in": "∈", r"\notin": "∉", r"\subset": "⊂", r"\forall": "∀",
-    r"\exists": "∃", r"\ell": "ℓ", r"\circ": "∘", r"\star": "∗", r"\dagger": "†",
+    r"\Rightarrow": "⇒", r"\Leftrightarrow": "⇔", r"\iff": "⇔", r"\implies": "⇒", r"\mapsto": "↦",
+    r"\infty": "∞", r"\partial": "∂", r"\nabla": "∇", r"\sum": "∑", r"\prod": "∏", r"\int": "∫",
+    r"\propto": "∝", r"\in": "∈", r"\notin": "∉", r"\subset": "⊂", r"\subseteq": "⊆", r"\supseteq": "⊇",
+    r"\cup": "∪", r"\cap": "∩", r"\forall": "∀", r"\exists": "∃", r"\ell": "ℓ", r"\circ": "∘",
+    r"\star": "∗", r"\dagger": "†", r"\ll": "≪", r"\gg": "≫", r"\mid": "|", r"\setminus": "∖",
+    r"\langle": "⟨", r"\rangle": "⟩", r"\lceil": "⌈", r"\rceil": "⌉", r"\lfloor": "⌊", r"\rfloor": "⌋",
+    r"\inf": "inf", r"\sup": "sup", r"\min": "min", r"\max": "max", r"\lim": "lim",
+    r"\limsup": "lim sup", r"\liminf": "lim inf", r"\arg": "arg", r"\log": "log", r"\ln": "ln",
+    r"\exp": "exp", r"\sin": "sin", r"\cos": "cos", r"\tan": "tan", r"\det": "det", r"\Tr": "Tr", r"\Pr": "Pr",
 }
 _LATEX_CMD_RE = re.compile(
     r"\\(?:mathbb\{([A-Z])\}|(" + "|".join(k[1:] for k in sorted(_LATEX_SYMBOLS.keys(), key=len, reverse=True)) + r"))(?![A-Za-z])"
 )
 _BB_MAP = {"E": "𝔼", "R": "ℝ", "N": "ℕ", "Z": "ℤ", "P": "ℙ", "Q": "ℚ", "C": "ℂ"}
 _SKIP_SPAN_RE = re.compile(
-    r"https?://\S+|(?<![A-Za-z0-9])(?:\.{0,2}/|(?:work|output|input|dev|app|scripts|extracted_figures|previews)/)[A-Za-z0-9_./-]+|\b[A-Za-z0-9_.-]+\.(?:png|jpg|jpeg|pdf|pptx|json|csv|py|md|yaml|yml|tex|txt)\b",
+    r"https?://\S+|(?<![A-Za-z0-9α-ωΑ-Ω)])(?:\.{1,2}/|(?:work|output|input|dev|app|scripts|extracted_figures|previews)/|/(?:app|input|output|tmp|work|var|usr|etc|opt|home|root|share)/)[A-Za-z0-9_./-]+|\b[A-Za-z0-9_.-]+\.(?:png|jpg|jpeg|pdf|pptx|json|csv|py|md|yaml|yml|tex|txt)\b",
     re.IGNORECASE,
 )
 _MATH_WORD_BASES = {
@@ -235,10 +263,15 @@ _NBSP_COMPOUND_UNIT_RE = re.compile(
 )
 
 
+_SUP_DIGITS_TRANS = str.maketrans("0123456789+-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻")
+
+
 def _normalize_latex_and_units(text: str) -> str:
     """Convert common LaTeX symbol commands to Unicode and protect compound units with NBSP."""
     if not text:
         return ""
+    # Fix mixed superscript/ASCII exponents like "10⁻¹0" -> "10⁻¹⁰" or "10⁻³0" -> "10⁻³⁰"
+    text = re.sub(r"(10[⁻⁺][⁰¹²³⁴⁵⁶⁷⁸⁹]*)(\d{1,2})\b", lambda m: m.group(1) + m.group(2).translate(_SUP_DIGITS_TRANS), text)
 
     def _rep_cmd(m: re.Match) -> str:
         if m.group(1):
@@ -247,6 +280,22 @@ def _normalize_latex_and_units(text: str) -> str:
         return _LATEX_SYMBOLS.get(cmd, m.group(0))
 
     out = _LATEX_CMD_RE.sub(_rep_cmd, text)
+    # Convert LaTeX norm bars, wrappers, fractions, and sizing directives WITHOUT dropping any math term
+    out = out.replace(r"\|", "‖")
+    out = re.sub(r"\\(?:left|right|big|Big|bigg|Bigg|displaystyle)\b", "", out)
+    out = re.sub(r"\\(?:quad|qquad|,|;|!)", " ", out)
+    # Unwrap \mathrm{...}, \text{...}, \mathbf{...}, \mathcal{...}, \operatorname{...}
+    for _ in range(3):
+        out_next = re.sub(
+            r"\\(?:mathrm|text|textbf|textit|mathbf|boldsymbol|mathcal|operatorname|overline|underline)\s*\{([^{}]*)\}",
+            r"\1",
+            out,
+        )
+        out_next = re.sub(r"\\(?:hat|bar|tilde|vec)\s*\{([^{}]*)\}", r"\1", out_next)
+        out_next = re.sub(r"\\frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", lambda m: f"{m.group(1)}/{m.group(2)}" if (len(m.group(1)) <= 4 and len(m.group(2)) <= 4 and " " not in m.group(1) and " " not in m.group(2)) else f"({m.group(1)})/({m.group(2)})", out_next)
+        if out_next == out:
+            break
+        out = out_next
     # Strip inline $...$ wrappers around short math snippets (without touching currency like $100)
     out = re.sub(r"\$([^$\n]{1,60}[_^α-ωΑ-Ω\\][^$\n]{0,60})\$", r"\1", out)
     # Insert NBSP inside compound units so lines don't split '500 m s⁻¹' awkwardly
@@ -257,12 +306,25 @@ def _normalize_latex_and_units(text: str) -> str:
     return out
 
 
-def _format_script_inner(s: str) -> str:
-    """Clean minus sign inside a subscript/superscript span (e.g. '-1' -> '−1')."""
+_SUB_DIGIT_TRANS = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
+
+
+def _format_script_inner(s: str, is_sub: bool = False) -> str:
+    """Clean minus signs, nested Greek/Unicode subscripts, and chemical formula digits inside a sub/superscript span."""
     s = s.strip()
     if s.startswith("-"):
         s = "−" + s[1:]
     s = re.sub(r"(?<=[(\s/,=])-", "−", s)
+    # Flatten any nested _{...} or _X (including Greek/Unicode subscripts) so zero raw '_' leaks inside equation cards!
+    s = re.sub(r"[_^]\{([^}]+)\}", r"\1", s)
+    s = re.sub(r"(?<=[A-Za-zα-ωΑ-Ωϕϵϑϰϱℓ])_([A-Za-z0-9α-ωΑ-Ωϕϵϑϰϱℓ∞]{1,4})", r"\1", s)
+    # Convert embedded chemical digits inside subscripts (e.g. X_{A2B} -> 'A₂B')
+    if is_sub:
+        s = re.sub(
+            r"\b((?:H|O|N|C|S|P|Cl|Fe|Li|Na|Mg|Al|Si|Ti|Mn|Co|Ni|Cu|Zn|Mo|Nb|W)\d+(?:[A-Z][a-z]?\d*)*)\b",
+            lambda m: re.sub(r"\d+", lambda dm: dm.group(0).translate(_SUB_DIGIT_TRANS), m.group(1)),
+            s,
+        )
     return s
 
 
@@ -270,12 +332,13 @@ def _parse_math_runs_segment(seg: str) -> List[Tuple[str, str]]:
     """Parse a non-URL/non-path text segment into (text, 'normal'|'sub'|'sup') runs.
 
     Guarantees:
-      - f_{-1} or f_-1 -> ('f', 'normal'), ('−1', 'sub')  (NEVER superscript inverse!)
-      - P^D_ex / P^{D}_{ex} -> ('P', 'normal'), ('D', 'sup'), ('ex', 'sub')
-      - e^(-E) / e^{-E} -> ('e', 'normal'), ('−E', 'sup')
-      - k_B T, u_i, a_n, D_joint, s_{H2O2}, 10^4, s^-1 -> native sub/sup runs
+      - Negative subscripts (e.g. x_{-1}, x_-1) stay subscript (never superscript inverse)
+      - Simultaneous super/subscripts render as native DrawingML sub/sup runs
+      - Parenthesized exponents (e.g. e^(-x)) and compound units render cleanly
       - snake_case identifiers like slide_plan or max_slides are left untouched.
     """
+    # Normalize Unicode superscript minus before a plain letter/digit (e.g. "e⁻E" -> "e^{-E}", "e⁻L" -> "e^{-L}")
+    seg = re.sub(r"(?<=[eE0-9])⁻([A-Za-z][A-Za-z0-9]?)(?![A-Za-z0-9_])", r"^{-\1}", seg)
     runs: List[Tuple[str, str]] = []
     n = len(seg)
     i = 0
@@ -291,24 +354,29 @@ def _parse_math_runs_segment(seg: str) -> List[Tuple[str, str]]:
         if pos <= 0:
             return False
         prev_ch = seg[pos - 1]
-        if prev_ch in ")]}'\"′*†":
+        if prev_ch in ")]}'\"′*†•·⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹∑∏∫":
             return True
-        # Immediately after another parsed script run (e.g. P^D_ex, e^-_aq) or short chemical fragment like H_2O_2
+        # Immediately after another parsed script run or short chemical fragment
         if runs and runs[-1][1] in ("sup", "sub") and len(buf) <= 2:
             return True
-        if not (prev_ch.isalpha() or prev_ch in "αβγδεζηθικλμνξπρστυφχψωϕϵϑϰϱΓΔΘΛΞΠΣΦΨΩℓ"):
+        if not (prev_ch.isalnum() or prev_ch in "αβγδεζηθικλμνξπρστυφχψωϕϵϑϰϱΓΔΘΛΞΠΣΦΨΩℓ∞∇∂"):
             return False
         # Walk backwards across contiguous letters/digits
         j = pos - 1
-        while j >= 0 and (seg[j].isalnum() or seg[j] in "αβγδεζηθικλμνξπρστυφχψωϕϵϑϰϱΓΔΘΛΞΠΣΦΨΩℓ_"):
+        while j >= 0 and (seg[j].isalnum() or seg[j] in "αβγδεζηθικλμνξπρστυφχψωϕϵϑϰϱΓΔΘΛΞΠΣΦΨΩℓ∞_"):
             j -= 1
         base = seg[j + 1 : pos]
         if "_" in base:
             # Already inside a multi-underscore snake_case token unless preceded by a math script
             return False
+        # Chemical formulas / compound identifiers with numeric subscript (e.g. AB_2, XY_3)
+        if base and base[0].isupper() and pos + 1 < n and seg[pos + 1].isdigit():
+            return True
+        if prev_ch.isdigit():
+            return False
         if len(base) <= 2:
             return True
-        if base.lower() in _MATH_WORD_BASES or base in _MATH_WORD_BASES:
+        if base.lower() in _MATH_WORD_BASES or base in _MATH_WORD_BASES or base.lower() in {"max", "min", "inf", "sup", "arg", "lim"}:
             return True
         return False
 
@@ -330,11 +398,8 @@ def _parse_math_runs_segment(seg: str) -> List[Tuple[str, str]]:
                     k += 1
                 if depth == 0 and k - 1 > i + 2:
                     inner = seg[i + 2 : k - 1]
-                    # Flatten any nested single-level _ or ^ inside superscripts like e^{-E/(k_B T)}
-                    inner_clean = re.sub(r"[_^]\{([^}]+)\}", r"\1", inner)
-                    inner_clean = re.sub(r"(?<=[A-Za-zα-ωΑ-Ω])_([A-Za-z0-9]{1,3})\b", r"\1", inner_clean)
                     _flush()
-                    runs.append((_format_script_inner(inner_clean), "sub" if is_sub else "sup"))
+                    runs.append((_format_script_inner(inner, is_sub=is_sub), "sub" if is_sub else "sup"))
                     i = k
                     continue
 
@@ -350,37 +415,41 @@ def _parse_math_runs_segment(seg: str) -> List[Tuple[str, str]]:
                     k += 1
                 if depth == 0 and k - 1 > i + 2:
                     inner = seg[i + 2 : k - 1]
-                    inner_clean = re.sub(r"[_^]\{([^}]+)\}", r"\1", inner)
-                    inner_clean = re.sub(r"(?<=[A-Za-zα-ωΑ-Ω])_([A-Za-z0-9]{1,3})\b", r"\1", inner_clean)
                     _flush()
-                    runs.append((_format_script_inner(inner_clean), "sup"))
+                    runs.append((_format_script_inner(inner, is_sub=False), "sup"))
                     i = k
                     continue
 
-            # Case 3: Unbraced superscript ^-1, ^4, ^D, ^-, ^+, ^*
-            if not is_sub and i > 0 and (seg[i - 1].isalnum() or seg[i - 1] in ")]αβγδεζηθικλμνξπρστυφχψωϕϵϑϰϱΓΔΘΛΞΠΣΦΨΩ°" or (not buf and runs)):
-                m_sup = re.match(r"([+-−]?\d+(?:\.\d+)?[A-Za-z]?|[+-−]|[*†]|[A-Za-zα-ωΑ-Ωϕϵϑϰϱ](?![A-Za-z0-9]))", seg[i + 1 :])
+            # Case 3: Unbraced superscript ^-1, ^-E, ^4, ^D, ^-, ^+, ^*, ^‡, ∇^2
+            if not is_sub and i > 0 and (seg[i - 1].isalnum() or seg[i - 1] in ")]αβγδεζηθικλμνξπρστυφχψωϕϵϑϰϱΓΔΘΛΞΠΣΦΨΩℓ°∇∂" or (not buf and runs)):
+                m_sup = re.match(r"([+-−]?\d+(?:\.\d+)?[A-Za-z]?|[+-−]?[A-Za-zα-ωΑ-Ωϕϵϑϰϱℓ∞](?![A-Za-z0-9])|[+-−]|[*†‡])", seg[i + 1 :])
                 if m_sup:
                     token = m_sup.group(1)
                     _flush()
-                    runs.append((_format_script_inner(token), "sup"))
+                    runs.append((_format_script_inner(token, is_sub=False), "sup"))
                     i += 1 + len(token)
                     continue
 
-            # Case 4: Unbraced subscript k_B, u_i, a_n, P_ex, D_joint, s_H2O2, f_-1, e^-_aq, κ_D, H_2O_2, r_ϕ
+            # Case 4: Unbraced subscript (e.g. x_i, k_B, y_-1, A_2B)
             if is_sub and _can_take_unbraced_sub(i):
                 m_sub = re.match(
-                    r"([+-−]?\d+(?![a-z0-9_])|[A-Za-z0-9α-ωΑ-Ωϕϵϑϰϱ]{1,6}(?:[+-])?(?![A-Za-z0-9_]))",
+                    r"([+-−]?\d+(?![a-z0-9_])|[A-Za-z0-9α-ωΑ-Ωϕϵϑϰϱℓ∞]{1,6}(?:[+-])?(?![A-Za-z0-9_])|[+*\-](?![A-Za-z0-9_]))",
                     seg[i + 1 :],
                 )
                 if m_sub:
                     token = m_sub.group(1)
-                    # Guard against trailing English words like "a_very" only if base is 'a' and token is a common stopword
-                    if i >= 1 and seg[i - 1] in "aA" and token.lower() in {"the", "and", "for", "with", "from", "that", "this", "very"}:
+                    # Guard against snake_case English words like max_slides or a_very
+                    j_b = i - 1
+                    while j_b >= 0 and seg[j_b].isalpha():
+                        j_b -= 1
+                    word_base = seg[j_b + 1 : i].lower()
+                    if word_base in {"max", "min", "inf", "sup", "arg", "lim"} and len(token) > 3:
+                        pass
+                    elif i >= 1 and seg[i - 1] in "aA" and token.lower() in {"the", "and", "for", "with", "from", "that", "this", "very"}:
                         pass
                     else:
                         _flush()
-                        runs.append((_format_script_inner(token), "sub"))
+                        runs.append((_format_script_inner(token, is_sub=True), "sub"))
                         i += 1 + len(token)
                         continue
 
@@ -437,6 +506,59 @@ def _set_run_baseline(run: Any, mode: str) -> None:
         del rPr.attrib["baseline"]
 
 
+# Generic active-font cmap context (populated in build_pptx_deck from the resolved theme/host font)
+_ACTIVE_FONT_CMAP_CONTEXT: Dict[str, Any] = {
+    "regular_cmap": None,
+    "bold_cmap": None,
+    "prefer_serif": False,
+    "installed_fonts": None,
+}
+
+
+def _split_runs_by_glyph_coverage(
+    chunk: str,
+    base_font: Optional[str],
+    is_bold: bool,
+) -> List[Tuple[str, Optional[str]]]:
+    """Split `chunk` by real font cmap coverage: keep theme font for covered glyphs, route missing glyphs to fallback chain."""
+    if not chunk:
+        return [("", base_font)]
+    ctx = _ACTIVE_FONT_CMAP_CONTEXT
+    # Resolve cmap for explicit run font if given (ignoring '+mn-lt'/'mj-lt' theme tokens), else active theme cmap
+    if base_font and not base_font.startswith("+"):
+        cmap = get_font_cmap(base_font, bold=is_bold) or get_font_cmap(base_font, bold=False)
+    else:
+        cmap = ctx.get("bold_cmap") if is_bold else ctx.get("regular_cmap")
+        if cmap is None:
+            cmap = ctx.get("regular_cmap")
+    if cmap is None:
+        return [(chunk, base_font)]
+
+    out: List[Tuple[str, Optional[str]]] = []
+    cur_font: Optional[str] = base_font
+    buf: List[str] = []
+    for ch in chunk:
+        cp = ord(ch)
+        if ch.isspace() or cp < 0x20 or cp in cmap:
+            target_f = base_font
+        else:
+            fb = find_fallback_font_for_char(
+                ch,
+                prefer_serif=bool(ctx.get("prefer_serif")),
+                bold=is_bold,
+                installed_fonts=ctx.get("installed_fonts"),
+            )
+            target_f = fb if fb else base_font
+        if target_f != cur_font and buf:
+            out.append(("".join(buf), cur_font))
+            buf.clear()
+        cur_font = target_f
+        buf.append(ch)
+    if buf:
+        out.append(("".join(buf), cur_font))
+    return out or [(chunk, base_font)]
+
+
 def _write_math_runs_to_paragraph(
     p: Any,
     text: str,
@@ -447,7 +569,12 @@ def _write_math_runs_to_paragraph(
     color_rgb: Optional[Tuple[int, int, int]] = None,
     captured_style: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """Replace all runs in paragraph `p` with math-formatted normal/sub/sup runs."""
+    """Replace all runs in paragraph `p` with math-formatted normal/sub/sup runs.
+
+    Uses generic TrueType/OpenType cmap glyph-coverage inspection so ONLY glyphs missing from
+    the active theme/host font are routed to the installed fallback font chain, while all
+    covered prose preserves pure template theme font inheritance.
+    """
     from pptx.dml.color import RGBColor
     from pptx.util import Pt
 
@@ -459,7 +586,13 @@ def _write_math_runs_to_paragraph(
         parsed = [("", "normal")]
 
     style = captured_style or {}
+    eff_bold = bool(bold) if bold is not None else bool(style.get("bold"))
+
+    expanded: List[Tuple[str, str, Optional[str]]] = []
     for chunk, mode in parsed:
+        for sub_txt, sub_font in _split_runs_by_glyph_coverage(chunk, font_name, eff_bold):
+            expanded.append((sub_txt, mode, sub_font))
+    for chunk, mode, run_font in expanded:
         r = p.add_run()
         r.text = chunk
         if style:
@@ -468,7 +601,7 @@ def _write_math_runs_to_paragraph(
                 style,
                 override_pt=font_pt,
                 force_bold=bold,
-                font_override=font_name,
+                font_override=run_font,
             )
             if italic is not None:
                 r.font.italic = italic
@@ -480,27 +613,26 @@ def _write_math_runs_to_paragraph(
                 r.font.bold = bold
             if italic is not None:
                 r.font.italic = italic
-            if font_name:
-                r.font.name = font_name
+            if run_font:
+                r.font.name = run_font
             if color_rgb is not None:
                 r.font.color.rgb = RGBColor(*color_rgb)
         if mode in ("sub", "sup"):
             _set_run_baseline(r, mode)
 
 
-def _concise_caption(text: str, max_chars: int = 112) -> str:
-    """Trim verbose captions cleanly so 14pt captions fit in 1-2 lines without shrinking below 14pt."""
+_ABBREV_DOT_RE = re.compile(
+    r"(?:\b(?:Sec|Secs|pp|p|vs|Fig|Figs|Eq|Eqs|Tab|Tabs|Ref|Refs|al|e\.g|i\.e|No|Vol|Dr|Prof|approx|ca|cf|viz|Ch|App))$",
+    re.IGNORECASE,
+)
+
+
+def _concise_caption(text: str, max_chars: int = 160) -> str:
+    """Shorten overly long captions at a complete sentence/clause boundary (NEVER appends ellipsis or breaks parens)."""
     t = re.sub(r"\s+", " ", (text or "").strip())
     if len(t) <= max_chars:
         return t
-    cut = t[:max_chars]
-    # Prefer cutting at sentence boundary if within last 35 chars
-    for sep in (". ", "; ", " — ", ", "):
-        idx = cut.rfind(sep)
-        if idx >= max_chars * 0.58:
-            return cut[:idx].rstrip(" ,;:") + "."
-    sp = cut.rfind(" ")
-    return (cut[:sp] if sp > 20 else cut).rstrip(" ,;:") + "…"
+    return trim_complete_text(t, max_chars=max_chars)
 
 
 def _format_notes(notes_obj: Any) -> str:
@@ -520,19 +652,58 @@ def _format_notes(notes_obj: Any) -> str:
     return "\n\n".join(parts)
 
 
-def _format_evidence_footer(slide_spec: Dict[str, Any]) -> str:
+def _compact_locator(loc: str) -> str:
+    """Compact verbose academic prefixes so multi-locator Source: footers fit all primary slide references."""
+    s = re.sub(r"\s+", " ", (loc or "").strip())
+    s = re.sub(r"\bSections?\s+", "Sec. ", s)
+    s = re.sub(r"\bTheorems?\s+", "Thm. ", s)
+    s = re.sub(r"\bPropositions?\s+", "Prop. ", s)
+    s = re.sub(r"\bCorollar(?:y|ies)\s+", "Cor. ", s)
+    s = re.sub(r"\bFigures?\s+", "Fig. ", s)
+    s = re.sub(r"\bEquations?\s+", "Eq. ", s)
+    return s
+
+
+def _format_evidence_footer(slide_spec: Dict[str, Any], max_chars: int = 108) -> str:
+    """Build Source: footer strictly by whole |-separated locator tokens, preserving all primary refs & pages."""
     ev_list = slide_spec.get("evidence") or []
     locators: List[str] = []
     for ev in ev_list:
-        loc = (ev.get("locator") or "").strip()
+        loc = re.sub(r"\s+", " ", (ev.get("locator") or "").strip())
         if not loc:
             bits = [b for b in [ev.get("section"), ev.get("ref_id"), f"p. {ev['page']}" if ev.get("page") else None] if b]
             loc = ", ".join(bits)
         if loc and loc not in locators:
             locators.append(loc)
+    # Also ensure visual.ref_id is represented if somehow omitted from evidence[] locators
+    vis = slide_spec.get("visual") or {}
+    vref = (vis.get("ref_id") or "").strip()
+    if vref and not any(vref.lower() in l.lower() for l in locators):
+        vcap = vis.get("caption") or ""
+        pm = re.search(r"\(p\.\s*(\d+)\)", vcap)
+        locators.insert(0, f"{vref}, p. {pm.group(1)}" if pm else vref)
     if not locators:
         return ""
-    return "Source: " + " | ".join(locators[:3])
+    # Try verbatim locators first; if >1 locator exists and 2nd wouldn't fit, switch to compact prefixes so multi-locators survive!
+    def _pack(cands: List[str]) -> List[str]:
+        res: List[str] = []
+        cur = len("Source: ")
+        for c in cands[:4]:
+            sep = 3 if res else 0
+            if cur + sep + len(c) <= max_chars:
+                res.append(c)
+                cur += sep + len(c)
+            elif not res:
+                res.append(_concise_caption(c, max_chars=max(24, max_chars - len("Source: "))))
+                break
+        return res
+
+    chosen = _pack(locators)
+    if len(locators) > len(chosen):
+        comp_chosen = _pack([_compact_locator(l) for l in locators])
+        if len(comp_chosen) > len(chosen):
+            chosen = comp_chosen
+    return "Source: " + " | ".join(chosen)
 
 
 def _build_requirements_coverage(
@@ -685,21 +856,48 @@ def _build_requirements_coverage(
     return coverage
 
 
+def _expand_pages_from_locators(ev_list: List[Dict[str, Any]]) -> List[int]:
+    """Collect integer pages from evidence[].page AND expand ranges in evidence[].locator (e.g. 'pp. 8–9', 'p. 10, 14')."""
+    pages_set = {int(e["page"]) for e in ev_list if e.get("page") is not None}
+    for e in ev_list:
+        loc = str(e.get("locator") or "")
+        for m in re.finditer(r"\bpp?\.\s*(\d{1,3})\s*[-–—]\s*(\d{1,3})\b", loc, re.IGNORECASE):
+            a, b = int(m.group(1)), int(m.group(2))
+            if 1 <= a <= b <= 200 and (b - a) <= 15:
+                pages_set.update(range(a, b + 1))
+        for m in re.finditer(r"\bpp?\.\s*(\d{1,3})(?:\s*,\s*(\d{1,3}))+", loc, re.IGNORECASE):
+            for num in re.findall(r"\d{1,3}", m.group(0)):
+                n_val = int(num)
+                if 1 <= n_val <= 200:
+                    pages_set.add(n_val)
+    return sorted(pages_set)
+
+
 def _export_evidence_maps(
     slides: List[Dict[str, Any]],
     output_dir: Path,
     deck_meta: Dict[str, Any],
     case_profile: Optional[Dict[str, Any]] = None,
+    slide_logs: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[Path, Path, List[Dict[str, Any]]]:
+    logs_by_idx = {int(sl.get("slide_number", i + 1)): sl for i, sl in enumerate(slide_logs or [])}
     rows: List[Dict[str, Any]] = []
     for idx, sl in enumerate(slides, start=1):
         vis = sl.get("visual") or {}
+        slog = logs_by_idx.get(idx) or {}
         ev_list = sl.get("evidence") or []
-        pages = sorted({int(e["page"]) for e in ev_list if e.get("page") is not None})
+        pages = _expand_pages_from_locators(ev_list)
         ref_ids = [e["ref_id"] for e in ev_list if e.get("ref_id")]
         locators = [e.get("locator", "") for e in ev_list if e.get("locator")]
         quotes = [e.get("quote", "") for e in ev_list if e.get("quote")]
         attributions = sorted({e.get("attribution", "this_paper") for e in ev_list})
+        # Sync visual_kind with actual built slide shapes so evidence_map never falsely claims an unrendered visual
+        actual_vkind = vis.get("kind", "none")
+        if slog:
+            if actual_vkind == "figure" and not slog.get("has_image"):
+                actual_vkind = "none"
+            elif actual_vkind == "table" and not slog.get("has_table"):
+                actual_vkind = "none"
         rows.append(
             {
                 "slide_number": idx,
@@ -707,11 +905,12 @@ def _export_evidence_maps(
                 "role": sl.get("role", ""),
                 "title": sl.get("title", ""),
                 "claim": sl.get("claim", ""),
-                "visual_kind": vis.get("kind", "none"),
-                "visual_ref_id": vis.get("ref_id"),
+                "visual_kind": actual_vkind,
+                "visual_ref_id": vis.get("ref_id") if actual_vkind != "none" else None,
                 "visual_focus": vis.get("focus"),
                 "visual_is_schematic": bool(vis.get("is_schematic", False)),
-                "visual_image_path": vis.get("image_path"),
+                "visual_image_path": vis.get("image_path") if actual_vkind == "figure" else None,
+                "table_subset_note": vis.get("table_subset_note"),
                 "evidence_count": len(ev_list),
                 "evidence_ref_ids": ref_ids,
                 "evidence_pages": pages,
@@ -785,7 +984,7 @@ def _write_fallback_outline(plan: Dict[str, Any], output_dir: Path) -> Tuple[Pat
     md_lines = [
         f"# {meta.get('title', 'Academic Presentation Outline')}",
         "",
-        f"> **Fallback Mode**: `python-pptx` is unavailable in this environment. Generated structured Markdown/HTML deck outline instead of `.pptx`.",
+        "> **Fallback Mode**: `python-pptx` is unavailable in this environment. Generated structured Markdown/HTML deck outline instead of `.pptx`.",
         "",
         f"- **Paper**: `{meta.get('paper_source', '')}`",
         f"- **Audience**: {meta.get('audience', 'N/A')} | **Duration**: {meta.get('duration_minutes', 'N/A')} min",
@@ -1204,6 +1403,7 @@ def _choose_fitting_body_font(
     height_in: float,
     start_pt: float = 17.0,
     min_pt: float = MIN_BODY_PT,
+    para_gap_pt: float = 6.5,
 ) -> Tuple[float, bool, float, float]:
     """Step down font size only down to min_pt; return (font_pt, overflow, used_pt, avail_pt)."""
     pt = start_pt
@@ -1214,11 +1414,92 @@ def _choose_fitting_body_font(
         for b in bullets:
             paras.append((f"• {b}", pt, False))
         # Account for textbox L/R margins + native bullet indent (~0.32 in) and wider serif glyphs so LibreOffice never spills
-        eff_w = max(1.2, (width_in - 0.30) * 0.90)
-        overflow, used_pt, avail_pt = estimate_box_overflow(paras, eff_w, height_in, line_spacing=1.32, para_gap_pt=6.5)
+        eff_w = max(1.2, (width_in - 0.32) * 0.88)
+        overflow, used_pt, avail_pt = estimate_box_overflow(
+            paras, eff_w, height_in, line_spacing=1.34, para_gap_pt=para_gap_pt
+        )
         if not overflow or pt <= min_pt:
             return pt, overflow, used_pt, avail_pt
         pt = max(min_pt, pt - 1.0)
+
+
+def _simulate_wrapped_lines(text: str, width_in: float, font_pt: float, is_bold: bool = True) -> List[str]:
+    """Approximate LibreOffice word-wrap lines to detect single-word orphan title wraps."""
+    t = re.sub(r"\s+", " ", (text or "").strip())
+    if not t:
+        return []
+    char_factor = 0.64 if is_bold else 0.57
+    usable_pt = max(60.0, (width_in - 0.16) * 72.0)
+    max_units = max(12.0, usable_pt / (font_pt * char_factor))
+    words = t.split(" ")
+    lines: List[str] = []
+    cur: List[str] = []
+    cur_u = 0.0
+    for w in words:
+        w_u = sum(1.75 if ord(ch) > 127 else 1.0 for ch in w)
+        add_u = w_u + (1.0 if cur else 0.0)
+        if cur and (cur_u + add_u) > max_units:
+            lines.append(" ".join(cur))
+            cur = [w]
+            cur_u = w_u
+        else:
+            cur.append(w)
+            cur_u += add_u
+    if cur:
+        lines.append(" ".join(cur))
+    return lines
+
+
+def _fit_title_geometry_and_pt(
+    prs: Any,
+    slide: Any,
+    title_ph: Any,
+    title_text: str,
+    tl: float,
+    tt: float,
+    tw: float,
+    th: float,
+    role: str,
+) -> Tuple[float, float]:
+    """Clamp title height above any template decorative rule and step down font size to avoid 1-word orphan wraps."""
+    emu = 914400.0
+    slide_w_in = prs.slide_width / emu
+    eff_th = th
+    if role != "title" and title_ph is not None:
+        # Detect thin horizontal accent lines sitting below the title band on master/layout
+        rule_top_min = None
+        for container in (prs.slide_master, slide.slide_layout):
+            for sh in container.shapes:
+                if sh.is_placeholder:
+                    continue
+                sh_h = sh.height / emu
+                sh_w = sh.width / emu
+                sh_t = sh.top / emu
+                if sh_h <= 0.09 and sh_w >= slide_w_in * 0.35 and (tt + 0.30) < sh_t <= (tt + th + 0.14):
+                    if rule_top_min is None or sh_t < rule_top_min:
+                        rule_top_min = sh_t
+        if rule_top_min is not None:
+            clamped_th = max(0.48, rule_top_min - tt - 0.06)
+            if clamped_th < eff_th - 0.02:
+                eff_th = clamped_th
+                _set_shape_bounds(title_ph, tl, tt, tw, eff_th)
+
+    start_t_pt = 34.0 if role == "title" else 26.0
+    t_pt = start_t_pt
+    while t_pt > MIN_TITLE_PT:
+        ov, _, _ = estimate_box_overflow([(title_text, t_pt, True)], tw - 0.10, eff_th, line_spacing=1.18)
+        lines = _simulate_wrapped_lines(title_text, tw, t_pt, is_bold=True)
+        has_orphan = (
+            role != "title"
+            and len(lines) == 2
+            and len(lines[1].split()) == 1
+            and len(lines[1]) <= 15
+        )
+        tight_single_band = (role != "title" and eff_th <= 0.72 and len(lines) >= 2)
+        if not ov and not has_orphan and not tight_single_band:
+            break
+        t_pt = max(MIN_TITLE_PT, t_pt - 1.0)
+    return t_pt, eff_th
 
 
 def _set_shape_bounds(shape: Any, left_in: float, top_in: float, width_in: float, height_in: float) -> None:
@@ -1311,12 +1592,19 @@ def _apply_captured_style(run: Any, style: Dict[str, Any], override_pt: Optional
         pass
 
 
-def _is_dark_background_behind(prs: Any, slide: Any, box_l: float, box_t: float, box_w: float, box_h: float) -> bool:
-    """Return True if the topmost template master/layout solid fill behind (box_l, box_t, box_w, box_h) is dark (luminance < 0.40)."""
+def _get_background_rgb_behind(
+    prs: Any,
+    slide: Any,
+    box_l: float,
+    box_t: float,
+    box_w: float,
+    box_h: float,
+) -> Tuple[int, int, int]:
+    """Return the topmost solid fill RGB behind (box_l, box_t, box_w, box_h) across master/layout/slide shapes (default white)."""
     emu = 914400.0
     bx0, by0, bx1, by1 = box_l, box_t, box_l + box_w, box_t + box_h
     b_area = max(box_w * box_h, 0.01)
-    top_rgb: Optional[Tuple[int, int, int]] = None
+    top_rgb: Tuple[int, int, int] = (255, 255, 255)
 
     def _fill_rgb(fill_obj: Any) -> Optional[Tuple[int, int, int]]:
         try:
@@ -1327,8 +1615,8 @@ def _is_dark_background_behind(prs: Any, slide: Any, box_l: float, box_t: float,
             pass
         return None
 
-    # Check master background -> master shapes -> layout background -> layout shapes (bottom to top z-order)
-    for bg_owner in (prs.slide_master, slide.slide_layout):
+    # Check master -> layout -> slide background/shapes in z-order
+    for bg_owner in (prs.slide_master, slide.slide_layout, slide):
         try:
             rgb = _fill_rgb(bg_owner.background.fill)
             if rgb is not None:
@@ -1351,8 +1639,12 @@ def _is_dark_background_behind(prs: Any, slide: Any, box_l: float, box_t: float,
         except Exception:
             pass
 
-    if top_rgb is None:
-        return False
+    return top_rgb
+
+
+def _is_dark_background_behind(prs: Any, slide: Any, box_l: float, box_t: float, box_w: float, box_h: float) -> bool:
+    """Return True if the topmost template master/layout solid fill behind (box_l, box_t, box_w, box_h) is dark (luminance < 0.40)."""
+    top_rgb = _get_background_rgb_behind(prs, slide, box_l, box_t, box_w, box_h)
     lum = (0.299 * top_rgb[0] + 0.587 * top_rgb[1] + 0.114 * top_rgb[2]) / 255.0
     return lum < 0.40
 
@@ -1366,14 +1658,16 @@ def _update_title_run_level(
     fallback_style: Optional[Dict[str, Any]] = None,
     font_name: Optional[str] = None,
     force_light_color: bool = False,
+    strip_generic_font: bool = False,
 ) -> None:
-    """Update title text at run level with math formatting, preserving original font color/family and ensuring high contrast on dark headers."""
+    """Update title text at run level with math formatting, preserving template theme font inheritance and high contrast on dark headers."""
     tf = title_ph.text_frame
     tf.word_wrap = True
-    style = _capture_run_style(tf) if preserve_style else (fallback_style or {})
-    # Never leak generic Arial/Calibri if a resolved template font is known
+    style = dict(_capture_run_style(tf)) if preserve_style else dict(fallback_style or {})
+    if strip_generic_font and style.get("font_name") and style["font_name"].lower() in _GENERIC_MS_FONTS:
+        style["font_name"] = None
     eff_font = font_name
-    if preserve_style and style.get("font_name") and style["font_name"].lower() not in _GENERIC_MS_FONTS:
+    if preserve_style and style.get("font_name") and (not strip_generic_font or style["font_name"].lower() not in _GENERIC_MS_FONTS):
         eff_font = style["font_name"]
 
     # On dark header/cover fills, guarantee crisp white text if no light RGB is already captured
@@ -1401,6 +1695,7 @@ def _update_title_run_level(
         color_rgb=color_override,
         captured_style=style if style else None,
     )
+    p0.line_spacing = 1.18
     if align is not None:
         p0.alignment = align
 
@@ -1417,12 +1712,15 @@ def _populate_text_frame(
     para_gap_pt: float = 6.0,
     preserve_run_style: bool = False,
     strip_bullet_prefix_for_all: bool = False,
+    strip_generic_font: bool = False,
 ) -> None:
     from pptx.util import Pt
 
-    captured = _capture_run_style(tf) if preserve_run_style else {}
+    captured = dict(_capture_run_style(tf)) if preserve_run_style else {}
+    if strip_generic_font and captured.get("font_name") and captured["font_name"].lower() in _GENERIC_MS_FONTS:
+        captured["font_name"] = None
     eff_font = font_name
-    if preserve_run_style and captured.get("font_name") and captured["font_name"].lower() not in _GENERIC_MS_FONTS:
+    if preserve_run_style and captured.get("font_name") and (not strip_generic_font or captured["font_name"].lower() not in _GENERIC_MS_FONTS):
         eff_font = captured["font_name"]
     tf.word_wrap = True
 
@@ -1438,9 +1736,12 @@ def _populate_text_frame(
         existing_ps = list(tf.paragraphs)
         for idx, (txt, is_claim) in enumerate(lines_spec):
             p = existing_ps[idx] if idx < len(existing_ps) else tf.add_paragraph()
-            p_style = _capture_run_style(tf) if not p.runs else {
+            raw_p_font = (p.runs[0].font.name if p.runs else None) or captured.get("font_name")
+            if strip_generic_font and raw_p_font and raw_p_font.lower() in _GENERIC_MS_FONTS:
+                raw_p_font = None
+            p_style = dict(captured) if not p.runs else {
                 **captured,
-                "font_name": p.runs[0].font.name or captured.get("font_name"),
+                "font_name": raw_p_font,
                 "bold": p.runs[0].font.bold if p.runs[0].font.bold is not None else captured.get("bold"),
             }
             display_txt = txt if (is_claim or use_native_bullets or strip_bullet_prefix_for_all) else f"• {txt}"
@@ -1486,6 +1787,17 @@ def _populate_text_frame(
             _disable_paragraph_bullet(p, clear_indent=True)
 
 
+def _repair_json_mangled_latex(latex_str: str) -> str:
+    """Restore LaTeX commands corrupted by unescaped JSON control chars (e.g. '\\r'+'ho' -> '\\rho', '\\t'+'heta' -> '\\theta')."""
+    s = latex_str
+    s = re.sub(r"\r(?=ho\b|ightarrow\b|ight\b|angle\b|m\b|ef\b)", r"\\r", s)
+    s = re.sub(r"\t(?=au\b|heta\b|imes\b|ext\b|o\b|ilde\b|riangle)", r"\\t", s)
+    s = re.sub(r"\f(?=rac\b|orall\b|lat\b)", r"\\f", s)
+    s = re.sub(r"\x08(?=eta\b|ar\b|oldsymbol\b|f\b|inom\b|ig)", r"\\b", s)
+    s = re.sub(r"\n(?=abla\b|u\b|eq\b|ot\b|i\b)", r"\\n", s)
+    return s
+
+
 def _compile_latex_to_omml_node(latex_str: str) -> Optional[Any]:
     """Compile a LaTeX equation to an OOXML <a14:m> element via pandoc, if available."""
     pandoc = shutil.which("pandoc")
@@ -1498,7 +1810,7 @@ def _compile_latex_to_omml_node(latex_str: str) -> Optional[Any]:
     try:
         md_file = tmp_dir / "eq.md"
         pptx_file = tmp_dir / "eq.pptx"
-        clean_tex = latex_str.strip().strip("$").strip()
+        clean_tex = _repair_json_mangled_latex(latex_str).strip().strip("$").strip()
         md_file.write_text(f"$$\n{clean_tex}\n$$\n", encoding="utf-8")
         proc = subprocess.run(
             [pandoc, str(md_file), "-o", str(pptx_file)],
@@ -1521,6 +1833,46 @@ def _compile_latex_to_omml_node(latex_str: str) -> Optional[Any]:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+_MATH_SPECIAL_GLYPH_RE = re.compile(r"[α-ωΑ-Ωϕϵϑϰϱℓ←→↔⇒⇐≤≥≠≈≡×±∞∑∫∂∇∈∉∀∃¯∗·]")
+
+
+def _pick_math_fallback_font(
+    font_name: Optional[str],
+    env_caps: Optional[Dict[str, Any]] = None,
+    prefer_serif: bool = False,
+) -> Optional[str]:
+    """Select a Greek+math-complete installed font for equation <mc:Fallback> runs to prevent tofu boxes in LibreOffice."""
+    installed = set((env_caps or {}).get("installed_fonts", []))
+    cands = (
+        ["DejaVu Serif", "DejaVu Sans", "Liberation Serif", "Liberation Sans"]
+        if prefer_serif
+        else ["DejaVu Sans", "DejaVu Serif", "Liberation Sans", "Liberation Serif"]
+    )
+    if installed:
+        for c in cands:
+            if c in installed:
+                return c
+    return cands[0]
+
+
+def _estimate_equations_band_height_in(equations: List[Dict[str, Any]], width_in: float) -> float:
+    """Estimate callout height for equations[:3] accounting for line wraps on narrow 4:3 canvases."""
+    if not equations:
+        return 0.0
+    eqs = equations[:3]
+    eq_pt = 14.5 if len(eqs) == 1 else 14.0
+    usable_w_pt = max(120.0, (width_in - 0.34) * 72.0)
+    chars_per_line = max(24.0, usable_w_pt / (eq_pt * 0.56))
+    total_lines = 0
+    for eq in eqs:
+        lbl = (eq.get("label") or "").strip()
+        fb = (eq.get("unicode_fallback") or eq.get("latex") or "").strip()
+        disp = f"{fb}    ({lbl})" if (lbl and lbl not in fb) else fb
+        lines_here = max(1, int(-(-len(disp) // int(chars_per_line))))
+        total_lines += lines_here
+    return round(min(2.15, 0.20 + total_lines * 0.28), 3)
+
+
 def _add_equations_band(
     slide: Any,
     equations: List[Dict[str, Any]],
@@ -1530,12 +1882,13 @@ def _add_equations_band(
     height_in: float,
     font_name: Optional[str],
     accent_rgb: Tuple[int, int, int] = (20, 52, 92),
+    math_fallback_font: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Render equations in a clean callout strip using mc:AlternateContent (OMML + Unicode fallback).
 
     Microsoft PowerPoint displays editable native OMML (<mc:Choice Requires="a14">);
     LibreOffice Impress 24.2 renders the crisp styled Unicode fallback (<mc:Fallback>)
-    so exported PDF/PNG previews are never blank.
+    using a Greek+math-complete font (DejaVu Serif/Sans) so Greek letters/arrows never render as tofu.
     """
     from lxml import etree
     from pptx.dml.color import RGBColor
@@ -1546,8 +1899,9 @@ def _add_equations_band(
     MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
     A = "http://schemas.openxmlformats.org/drawingml/2006/main"
 
-    # Subtle tinted equation card background
+    # Subtle tinted equation card background (disable drop shadow cleanly)
     card = slide.shapes.add_shape(1, Inches(left_in), Inches(top_in), Inches(width_in), Inches(height_in))
+    card.shadow.inherit = False
     card.fill.solid()
     card.fill.fore_color.rgb = RGBColor(245, 247, 251)
     card.line.color.rgb = RGBColor(200, 210, 224)
@@ -1570,9 +1924,27 @@ def _add_equations_band(
         _disable_paragraph_bullet(p, clear_indent=True)
 
         label = (eq.get("label") or "").strip()
-        fallback = (eq.get("unicode_fallback") or eq.get("latex") or "").strip()
-        display_fb = f"{fallback}    ({label})" if (label and label not in fallback) else fallback
         latex_src = (eq.get("latex") or "").strip()
+        fallback = (eq.get("unicode_fallback") or latex_src or "").strip()
+        # Protect against dropped math operators (e.g. inf/sup/min/max/sum) when latex is richer than unicode_fallback
+        if latex_src and fallback:
+            clean_ltx = _repair_json_mangled_latex(latex_src).strip().strip("$").strip()
+            ltx_toks = extract_formula_symbol_tokens(clean_ltx, strip_label=label)
+            fb_toks = extract_formula_symbol_tokens(fallback, strip_label=label)
+            crit_ops = {"inf", "sup", "min", "max", "lim", "limsup", "liminf", "∑", "∏", "∫"}
+            missing_crit = [op for op in crit_ops if op in ltx_toks and op not in fb_toks]
+            if missing_crit or (len(ltx_toks) >= 5 and len(fb_toks) < int(len(ltx_toks) * 0.70)):
+                fallback = _normalize_latex_and_units(clean_ltx)
+        display_fb = f"{fallback}    ({label})" if (label and label not in fallback) else fallback
+
+        # Check glyph coverage via cmap; use math fallback font whenever any glyph is missing from active font
+        active_cmap = _ACTIVE_FONT_CMAP_CONTEXT.get("bold_cmap") or _ACTIVE_FONT_CMAP_CONTEXT.get("regular_cmap")
+        has_missing_glyph = (
+            any(not ch.isspace() and ord(ch) >= 0x20 and ord(ch) not in active_cmap for ch in display_fb)
+            if active_cmap is not None
+            else bool(_MATH_SPECIAL_GLYPH_RE.search(display_fb))
+        )
+        fb_font = (math_fallback_font or "DejaVu Sans") if has_missing_glyph else (font_name or math_fallback_font)
 
         omml_node = _compile_latex_to_omml_node(latex_src) if latex_src else None
         parsed_fb = _parse_math_runs(display_fb)
@@ -1582,31 +1954,33 @@ def _add_equations_band(
             choice.append(omml_node)
             fb_el = etree.SubElement(ac, f"{{{MC}}}Fallback")
             for chunk, rmode in parsed_fb:
-                ar = etree.SubElement(fb_el, f"{{{A}}}r")
-                rPr_attrs = {"lang": "en-US", "sz": str(int(eq_pt * 100)), "b": "1"}
-                if rmode == "sub":
-                    rPr_attrs["baseline"] = "-25000"
-                elif rmode == "sup":
-                    rPr_attrs["baseline"] = "30000"
-                rPr = etree.SubElement(ar, f"{{{A}}}rPr", **rPr_attrs)
-                if font_name:
-                    etree.SubElement(rPr, f"{{{A}}}latin", typeface=font_name)
-                sf = etree.SubElement(rPr, f"{{{A}}}solidFill")
-                etree.SubElement(sf, f"{{{A}}}srgbClr", val=f"{accent_rgb[0]:02X}{accent_rgb[1]:02X}{accent_rgb[2]:02X}")
-                at = etree.SubElement(ar, f"{{{A}}}t")
-                at.text = chunk
+                for sub_txt, sub_font in _split_runs_by_glyph_coverage(chunk, fb_font, is_bold=True):
+                    ar = etree.SubElement(fb_el, f"{{{A}}}r")
+                    rPr_attrs = {"lang": "en-US", "sz": str(int(eq_pt * 100)), "b": "1"}
+                    if rmode == "sub":
+                        rPr_attrs["baseline"] = "-25000"
+                    elif rmode == "sup":
+                        rPr_attrs["baseline"] = "30000"
+                    rPr = etree.SubElement(ar, f"{{{A}}}rPr", **rPr_attrs)
+                    eff_rf = sub_font or fb_font
+                    if eff_rf:
+                        etree.SubElement(rPr, f"{{{A}}}latin", typeface=eff_rf)
+                    sf = etree.SubElement(rPr, f"{{{A}}}solidFill")
+                    etree.SubElement(sf, f"{{{A}}}srgbClr", val=f"{accent_rgb[0]:02X}{accent_rgb[1]:02X}{accent_rgb[2]:02X}")
+                    at = etree.SubElement(ar, f"{{{A}}}t")
+                    at.text = sub_txt
             p._p.append(ac)
-            eq_logs.append({"label": label, "mode": "omml_with_unicode_fallback", "fallback": display_fb})
+            eq_logs.append({"label": label, "mode": "omml_with_unicode_fallback", "fallback": display_fb, "fallback_font": fb_font})
         else:
             _write_math_runs_to_paragraph(
                 p,
                 display_fb,
                 font_pt=eq_pt,
-                font_name=font_name,
+                font_name=fb_font,
                 bold=True,
                 color_rgb=accent_rgb,
             )
-            eq_logs.append({"label": label, "mode": "unicode_fallback", "fallback": display_fb})
+            eq_logs.append({"label": label, "mode": "unicode_fallback", "fallback": display_fb, "fallback_font": fb_font})
 
     return eq_logs
 
@@ -1651,16 +2025,16 @@ def _add_picture_fit_contain(slide: Any, image_path: Path, box_l: float, box_t: 
     return left, top, final_w, final_h
 
 
-def _estimate_cell_lines(text: str, col_w_in: float, font_pt: float) -> int:
-    """Conservatively estimate wrapped line count for a table cell at font_pt inside col_w_in."""
+def _estimate_cell_lines(text: str, col_w_in: float, font_pt: float, pad_lr_in: float = 0.08) -> int:
+    """Estimate wrapped line count for a table cell at font_pt inside col_w_in."""
     t = str(text or "").strip()
     if not t:
         return 1
-    usable_w_pt = max(24.0, (col_w_in - 0.14) * 72.0)
-    # Latin avg char width ~0.58 * pt, CJK ~1.02 * pt; add 1.12 word-wrap margin
+    usable_w_pt = max(24.0, (col_w_in - pad_lr_in) * 72.0)
+    # Latin avg char width ~0.55 * pt, CJK ~1.02 * pt; add 1.08 word-wrap margin
     eff_chars = sum(1.75 if ord(ch) > 127 else 1.0 for ch in t)
-    chars_per_line = max(4.0, usable_w_pt / (font_pt * 0.59))
-    lines = int(max(1, -(-int(eff_chars * 1.12 * 10) // int(chars_per_line * 10))))
+    chars_per_line = max(4.0, usable_w_pt / (font_pt * 0.56))
+    lines = int(max(1, -(-int(eff_chars * 1.08 * 10) // int(chars_per_line * 10))))
     return max(lines, t.count("\n") + 1)
 
 
@@ -1677,21 +2051,20 @@ def _optimize_table_col_widths(all_rows: List[List[Any]], n_cols: int, box_w: fl
             eff = sum(1.7 if ord(ch) > 127 else 1.0 for ch in txt)
             col_lens[ci] = max(col_lens[ci], min(38.0, eff + 2.0))
     tot = sum(col_lens)
-    min_col = min(0.75, box_w / max(n_cols * 1.5, 1.0))
+    min_col = min(0.72, box_w / max(n_cols * 1.6, 1.0))
     widths = [max(min_col, box_w * (cl / tot)) for cl in col_lens]
-    # Re-normalize exactly to box_w
     scale = box_w / sum(widths)
     widths = [w * scale for w in widths]
-    # Two quick rebalancing passes: transfer spare width from 1-line cols to wrapping cols
-    for _ in range(2):
+    # Three rebalancing passes: transfer spare width from 1-line cols to wrapping cols
+    for _ in range(3):
         max_lines_col = [max((_estimate_cell_lines(str(r[ci]) if ci < len(r) else "", widths[ci], font_pt) for r in all_rows), default=1) for ci in range(n_cols)]
-        donors = [ci for ci in range(n_cols) if max_lines_col[ci] == 1 and widths[ci] > min_col + 0.25]
+        donors = [ci for ci in range(n_cols) if max_lines_col[ci] == 1 and widths[ci] > min_col + 0.20]
         receivers = [ci for ci in range(n_cols) if max_lines_col[ci] >= 2]
         if not donors or not receivers:
             break
         pool = 0.0
         for ci in donors:
-            spare = min(0.28, (widths[ci] - min_col) * 0.28)
+            spare = min(0.32, (widths[ci] - min_col) * 0.32)
             widths[ci] -= spare
             pool += spare
         share = pool / len(receivers)
@@ -1704,21 +2077,40 @@ def _estimate_table_row_heights_in(
     all_rows: List[List[Any]],
     col_widths_in: List[float],
     font_pt: float,
-    pad_y_in: float = 0.08,
+    pad_y_in: float = 0.07,
+    line_mult: float = 1.24,
 ) -> List[float]:
-    """Estimate actual LibreOffice-rendered row heights in inches (including cell padding & wrapping)."""
+    """Estimate LibreOffice-rendered row heights in inches (including cell padding & wrapping)."""
     n_cols = len(col_widths_in)
-    line_h_in = (font_pt * 1.30) / 72.0
+    line_h_in = (font_pt * line_mult) / 72.0
     heights: List[float] = []
+    min_row_h = 0.25 if pad_y_in <= 0.03 else 0.28
     for ri, r in enumerate(all_rows):
         max_ln = 1
         for ci in range(n_cols):
             val = str(r[ci]) if ci < len(r) else ""
             max_ln = max(max_ln, _estimate_cell_lines(val, col_widths_in[ci], font_pt))
-        # Header gets slight extra breathing room; 1.08x safety for LibreOffice table row expansion
-        base_h = max_ln * line_h_in + pad_y_in + (0.04 if ri == 0 else 0.0)
-        heights.append(round(max(0.32, base_h * 1.08), 3))
+        base_h = max_ln * line_h_in + pad_y_in + (0.03 if ri == 0 else 0.0)
+        heights.append(round(max(min_row_h, base_h * 1.05), 3))
     return heights
+
+
+def _row_is_referenced_in_text(row: List[Any], ref_text: str) -> bool:
+    """Return True if distinctive numeric/label tokens from `row` appear in claim/bullets/notes."""
+    if not ref_text:
+        return False
+    ref_low = ref_text.lower()
+    for cell in row:
+        cs = str(cell or "").strip()
+        if not cs:
+            continue
+        # Distinctive decimal or multi-digit numeric values
+        for m in re.finditer(r"\d+\.\d+|\b\d{2,}\b", cs):
+            if m.group(0) in ref_low:
+                return True
+        if len(cs) >= 4 and not re.match(r"^[\d.,\s+-−]+$", cs) and cs.lower() in ref_low:
+            return True
+    return False
 
 
 def _add_clean_table(
@@ -1731,14 +2123,22 @@ def _add_clean_table(
     font_name: Optional[str],
     header_rgb: Tuple[int, int, int] = (24, 58, 98),
     min_table_pt: float = MIN_TABLE_PT,
+    referenced_text: str = "",
 ) -> Tuple[bool, float, float, List[List[Any]]]:
-    """Render a clean >=14pt table, optimizing widths and moving excess rows to speaker notes instead of shrinking <14pt.
+    """Render a clean >=14pt table without silent row loss.
+
+    Ordered escalation when tight:
+      1. Optimize column widths & step down 15pt -> 14.5pt -> 14pt (strict >= 14pt floor).
+      2. Compress cell padding & tighten line spacing (1.24 -> 1.12 -> 1.04; space_before/after=0).
+      3. Only as an absolute last resort when rows physically cannot fit on a single slide,
+         move ONLY unreferenced secondary rows to speaker notes (NEVER silently dropping a
+         row mentioned in claim/bullets/notes or the bottom row when 'bottom/last row' is cited!).
 
     Returns (overflow, font_pt, actual_rendered_h_in, omitted_rows).
     """
     from pptx.dml.color import RGBColor
     from pptx.enum.text import PP_ALIGN
-    from pptx.util import Inches
+    from pptx.util import Inches, Pt
 
     headers = table_data.get("headers") or []
     rows = list(table_data.get("rows") or [])
@@ -1748,37 +2148,62 @@ def _add_clean_table(
     if n_cols == 0 or (not headers and not rows):
         return False, min_table_pt, 0.0, []
 
-    # Try 15pt -> 14pt (HARD FLOOR: never below min_table_pt >= 14.0)
-    font_pt = max(14.0, min_table_pt)
+    # Step 1 & 2: Try progressive (font_pt, pad_y_in, line_mult) tiers keeping ALL rows intact at >=14pt!
+    floor_pt = max(14.0, min_table_pt)
     all_rows_full = ([headers] if headers else []) + rows
-    for cand_pt in (15.0, 14.5, max(14.0, min_table_pt)):
-        if cand_pt < min_table_pt:
+    tiers = [
+        (15.0, 0.07, 1.24),
+        (14.5, 0.06, 1.20),
+        (floor_pt, 0.05, 1.18),
+        (floor_pt, 0.03, 1.10),
+        (floor_pt, 0.02, 1.03),
+    ]
+    font_pt = floor_pt
+    pad_y_in = 0.02
+    line_mult = 1.03
+    col_widths = _optimize_table_col_widths(all_rows_full, n_cols, box_w, font_pt)
+    row_heights = _estimate_table_row_heights_in(all_rows_full, col_widths, font_pt, pad_y_in=pad_y_in, line_mult=line_mult)
+    for cand_pt, cand_pad, cand_lm in tiers:
+        if cand_pt < floor_pt:
             continue
         cw = _optimize_table_col_widths(all_rows_full, n_cols, box_w, cand_pt)
-        rh = _estimate_table_row_heights_in(all_rows_full, cw, cand_pt, pad_y_in=0.07)
-        if sum(rh) <= box_h * 1.01:
-            font_pt = cand_pt
+        rh = _estimate_table_row_heights_in(all_rows_full, cw, cand_pt, pad_y_in=cand_pad, line_mult=cand_lm)
+        if sum(rh) <= box_h * 1.06:
+            font_pt, pad_y_in, line_mult = cand_pt, cand_pad, cand_lm
+            col_widths, row_heights = cw, rh
             break
 
     kept_rows = list(rows)
     omitted_rows: List[List[Any]] = []
-    pad_y_in = 0.07
-    col_widths = _optimize_table_col_widths(([headers] if headers else []) + kept_rows, n_cols, box_w, font_pt)
-    row_heights = _estimate_table_row_heights_in(([headers] if headers else []) + kept_rows, col_widths, font_pt, pad_y_in=pad_y_in)
 
-    if sum(row_heights) > box_h * 1.01:
-        pad_y_in = 0.05
-        row_heights = _estimate_table_row_heights_in(([headers] if headers else []) + kept_rows, col_widths, font_pt, pad_y_in=pad_y_in)
-
-    # If still taller than box_h at 14pt, trim tail rows cleanly (keeping >=2 data rows) and disclose in notes
-    while sum(row_heights) > box_h * 1.02 and len(kept_rows) > 2:
-        omitted_rows.insert(0, kept_rows.pop())
-        col_widths = _optimize_table_col_widths(([headers] if headers else []) + kept_rows, n_cols, box_w, font_pt)
-        row_heights = _estimate_table_row_heights_in(([headers] if headers else []) + kept_rows, col_widths, font_pt, pad_y_in=pad_y_in)
+    # Step 3: Only omit unreferenced middle/secondary rows if even ultra-compact 14pt overflows box_h * 1.14!
+    # NEVER drop a row whose values appear in claim/bullets/notes, and protect bottom row if 'bottom/last row' is referenced!
+    if sum(row_heights) > box_h * 1.14 and len(kept_rows) > 6:
+        ref_low = (referenced_text or "").lower()
+        protect_last = bool(re.search(r"\b(?:bottom|last|final)\s+row\b|最后一行", ref_low))
+        while sum(row_heights) > box_h * 1.12 and len(kept_rows) > 4:
+            drop_idx = None
+            # Pick the last unreferenced non-protected row first
+            for cand_i in range(len(kept_rows) - 1, -1, -1):
+                if protect_last and cand_i == len(kept_rows) - 1:
+                    continue
+                if not _row_is_referenced_in_text(kept_rows[cand_i], referenced_text):
+                    drop_idx = cand_i
+                    break
+            if drop_idx is None:
+                # All remaining rows are referenced in claim/notes -> keep them intact instead of contradicting the talk!
+                break
+            omitted_rows.insert(0, kept_rows.pop(drop_idx))
+            col_widths = _optimize_table_col_widths(([headers] if headers else []) + kept_rows, n_cols, box_w, font_pt)
+            row_heights = _estimate_table_row_heights_in(([headers] if headers else []) + kept_rows, col_widths, font_pt, pad_y_in=pad_y_in, line_mult=line_mult)
 
     n_rows = (1 if headers else 0) + len(kept_rows)
+    # Proportionally tighten nominal XML row heights when ultra-compact table slightly exceeds box_h (keeps >=0.24in/row and avoids colliding with caption box)
+    if sum(row_heights) > box_h and box_h > 1.2:
+        scale_h = max(0.82, (box_h - 0.04) / max(sum(row_heights), 0.1))
+        row_heights = [round(max(0.24, h * scale_h), 3) for h in row_heights]
     actual_h = sum(row_heights)
-    overflow = actual_h > box_h * 1.05
+    overflow = actual_h > box_h * 1.12
 
     tbl_shape = slide.shapes.add_table(n_rows, n_cols, Inches(box_l), Inches(box_t), Inches(box_w), Inches(actual_h))
     tbl = tbl_shape.table
@@ -1788,8 +2213,9 @@ def _add_clean_table(
     for ri in range(n_rows):
         tbl.rows[ri].height = Inches(row_heights[ri])
 
-    pad_tb = Inches(0.025 if pad_y_in <= 0.05 else 0.035)
-    pad_lr = Inches(0.06)
+    pad_tb = Inches(0.015 if pad_y_in <= 0.025 else (0.022 if pad_y_in <= 0.04 else 0.032))
+    pad_lr = Inches(0.045)
+    tight_ls = 1.0 if line_mult <= 1.12 else 1.08
 
     row_offset = 0
     if headers:
@@ -1804,6 +2230,9 @@ def _add_clean_table(
             cell.text_frame.word_wrap = True
             p0 = cell.text_frame.paragraphs[0]
             p0.alignment = PP_ALIGN.LEFT if ci == 0 else PP_ALIGN.CENTER
+            p0.line_spacing = tight_ls
+            p0.space_before = Pt(0)
+            p0.space_after = Pt(0)
             _write_math_runs_to_paragraph(
                 p0,
                 str(headers[ci]) if ci < len(headers) else "",
@@ -1827,6 +2256,9 @@ def _add_clean_table(
             cell.text_frame.word_wrap = True
             p0 = cell.text_frame.paragraphs[0]
             p0.alignment = PP_ALIGN.LEFT if ci == 0 else PP_ALIGN.CENTER
+            p0.line_spacing = tight_ls
+            p0.space_before = Pt(0)
+            p0.space_after = Pt(0)
             _write_math_runs_to_paragraph(
                 p0,
                 str(r[ci]) if ci < len(r) else "",
@@ -1849,8 +2281,9 @@ def _add_caption_or_source_box(
     font_name: Optional[str],
     font_pt: float = MIN_CAPTION_PT,
     italic: bool = False,
-    color_rgb: Tuple[int, int, int] = (72, 82, 94),
+    color_rgb: Tuple[int, int, int] = (48, 58, 72),
     is_source_line: bool = False,
+    prs: Optional[Any] = None,
 ) -> None:
     from pptx.util import Inches
 
@@ -1858,6 +2291,10 @@ def _add_caption_or_source_box(
         return
     min_floor = MIN_SOURCE_PT if is_source_line else MIN_CAPTION_PT
     eff_pt = max(min_floor, font_pt)
+    eff_color = color_rgb
+    if prs is not None:
+        bg_rgb = _get_background_rgb_behind(prs, slide, left_in, top_in, width_in, height_in)
+        eff_color = pick_high_contrast_text_rgb(bg_rgb, preferred_dark=color_rgb, preferred_light=(241, 245, 249))
     tb = slide.shapes.add_textbox(Inches(left_in), Inches(top_in), Inches(width_in), Inches(height_in))
     tf = tb.text_frame
     tf.word_wrap = True
@@ -1873,24 +2310,41 @@ def _add_caption_or_source_box(
         font_name=font_name,
         bold=False,
         italic=italic,
-        color_rgb=color_rgb,
+        color_rgb=eff_color,
     )
 
 
 def _maybe_auto_split_slides(slides: List[Dict[str, Any]], max_slides: Optional[int], auto_split: bool) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """If a slide has >5 bullets and auto_split is enabled within max_slides, split cleanly."""
-    if not auto_split:
-        return slides, []
+    """Split oversized bullet slides (when auto_split) OR oversized >8-row table slides cleanly within max_slides."""
     result: List[Dict[str, Any]] = []
     splits_log: List[Dict[str, Any]] = []
     budget_extra = (max_slides - len(slides)) if max_slides else 10
 
     for sl in slides:
+        vis = sl.get("visual") or {}
+        tdata = vis.get("table_data") if vis.get("kind") == "table" else None
+        trows = (tdata or {}).get("rows") or []
+        # Always split an oversized table (>8 data rows) across 2 slides when budget allows so ZERO rows are truncated!
+        if budget_extra > 0 and len(trows) >= 9:
+            mid_r = (len(trows) + 1) // 2
+            sl1 = json.loads(json.dumps(sl))
+            sl2 = json.loads(json.dumps(sl))
+            sl1["title"] = f"{sl.get('title', '')} (1/2)"
+            sl1["visual"]["table_data"]["rows"] = trows[:mid_r]
+            sl2["slide_id"] = f"{sl.get('slide_id', 'S00')}B"
+            sl2["title"] = f"{sl.get('title', '')} (2/2)"
+            sl2["visual"]["table_data"]["rows"] = trows[mid_r:]
+            sl2["bullets"] = (sl.get("bullets") or [])[-1:]
+            result.extend([sl1, sl2])
+            budget_extra -= 1
+            splits_log.append({"original_slide_id": sl.get("slide_id"), "reason": f"auto_split_large_table ({len(trows)} rows -> {mid_r}+{len(trows)-mid_r})"})
+            continue
+
         bullets = sl.get("bullets") or []
         total_chars = sum(len(b) for b in bullets) + len(sl.get("claim", ""))
-        has_visual = bool((sl.get("visual") or {}).get("image_path") or (sl.get("visual") or {}).get("table_data"))
+        has_visual = bool(vis.get("image_path") or tdata)
         char_thresh = 420 if has_visual else 640
-        if budget_extra > 0 and len(bullets) >= 5 and total_chars > char_thresh:
+        if auto_split and budget_extra > 0 and len(bullets) >= 5 and total_chars > char_thresh:
             mid = len(bullets) // 2
             sl1 = json.loads(json.dumps(sl))
             sl2 = json.loads(json.dumps(sl))
@@ -1899,7 +2353,6 @@ def _maybe_auto_split_slides(slides: List[Dict[str, Any]], max_slides: Optional[
             sl2["slide_id"] = f"{sl.get('slide_id', 'S00')}B"
             sl2["title"] = f"{sl['title']} (2/2)"
             sl2["bullets"] = bullets[mid:]
-            # Keep visual on first slide unless none
             if has_visual:
                 sl2["visual"] = {"kind": "none"}
                 sl2["layout_hint"] = "title_and_body"
@@ -1919,19 +2372,23 @@ def _compute_tight_top_text_height(
     max_h_in: float,
     start_pt: float = 15.0,
     for_table: bool = False,
+    keep_min_bullets: int = 2,
 ) -> Tuple[float, float, bool, List[str]]:
-    """Return (box_h_in, chosen_font_pt, overflow, kept_bullets) cleanly fitting top text above wide figures or tables."""
+    """Return (box_h_in, chosen_font_pt, overflow, kept_bullets) with LibreOffice-safe clearance so figures/tables below NEVER overlap text."""
     kept = list(bullets)
-    pt, ov, used_pt, _ = _choose_fitting_body_font(claim, kept, width_in, max_h_in, start_pt=start_pt)
-    pad_mult = 1.14 if for_table else 1.06
-    pad_pt = 22.0 if for_table else 14.0
+    eff_min_b = min(keep_min_bullets, len(kept))
+    # Use 94% effective width to absorb host font-substitution metric widening in LibreOffice
+    eff_w = max(1.5, width_in * 0.94)
+    pt, ov, used_pt, _ = _choose_fitting_body_font(claim, kept, eff_w, max_h_in, start_pt=start_pt, para_gap_pt=3.0)
+    pad_mult = 1.14 if for_table else 1.12
+    pad_pt = 14.0 if for_table else 12.0
     needed_in = (used_pt * pad_mult + pad_pt) / 72.0
-    # If top bullets exceed max_h_in, trim tail bullet(s) down to 2 (or 1) so figures/tables keep generous canvas area
-    while needed_in > max_h_in * 1.04 and len(kept) > (1 if not for_table else 2):
+    while needed_in > max_h_in and len(kept) > eff_min_b:
         kept.pop()
-        pt, ov, used_pt, _ = _choose_fitting_body_font(claim, kept, width_in, max_h_in, start_pt=min(start_pt, 14.5))
+        pt, ov, used_pt, _ = _choose_fitting_body_font(claim, kept, eff_w, max_h_in, start_pt=min(start_pt, 14.5), para_gap_pt=3.0)
         needed_in = (used_pt * pad_mult + pad_pt) / 72.0
-    soft_cap = max_h_in * (1.22 if for_table else 1.08)
+    # Never clamp box_h below actual needed height (up to 1.45x max_h_in), preventing picture/table below from covering bottom lines
+    soft_cap = max(max_h_in * 1.45, min_h_in)
     box_h = max(min_h_in, min(soft_cap, needed_in))
     return round(box_h, 3), pt, ov, kept
 
@@ -1941,6 +2398,7 @@ def _update_existing_table_run_level(
     table_data: Dict[str, Any],
     font_name: Optional[str] = None,
     min_table_pt: float = MIN_TABLE_PT,
+    strip_generic_font: bool = False,
 ) -> Tuple[bool, int, float]:
     """Update an existing table in-place with math runs, >=14pt floor, and accurate LibreOffice height estimation.
 
@@ -1965,7 +2423,7 @@ def _update_existing_table_run_level(
     opt_widths = _optimize_table_col_widths(all_rows, n_cols, tbl_w_in, target_pt)
     for ci in range(n_cols):
         tbl.columns[ci].width = Inches(opt_widths[ci])
-    row_heights = _estimate_table_row_heights_in(all_rows, opt_widths, target_pt, pad_y_in=0.06)
+    row_heights = _estimate_table_row_heights_in(all_rows, opt_widths, target_pt, pad_y_in=0.05)
 
     cells_modified = 0
     for ri, rvals in enumerate(all_rows):
@@ -1974,9 +2432,11 @@ def _update_existing_table_run_level(
             new_val = str(rvals[ci]) if ci < len(rvals) else ""
             cell = tbl.cell(ri, ci)
             old_val = cell.text.strip()
-            style = _capture_run_style(cell.text_frame)
+            style = dict(_capture_run_style(cell.text_frame))
+            if strip_generic_font and style.get("font_name") and style["font_name"].lower() in _GENERIC_MS_FONTS:
+                style["font_name"] = None
             eff_font = font_name
-            if style.get("font_name") and style["font_name"].lower() not in _GENERIC_MS_FONTS:
+            if style.get("font_name") and (not strip_generic_font or style["font_name"].lower() not in _GENERIC_MS_FONTS):
                 eff_font = style["font_name"]
             orig_pt = (style["font_size"].pt if style.get("font_size") else target_pt)
             cell_pt = max(target_pt, orig_pt)
@@ -2153,6 +2613,79 @@ def _run_post_build_assertions(
     return {"passed": len(failures) == 0, "failure_count": len(failures), "failures": failures}
 
 
+def _build_figure_lookup(ev_index: Optional[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """Build case-insensitive lookup table from ref_id / display / image stem to extracted figure dict."""
+    lookup: Dict[str, Dict[str, Any]] = {}
+    for fig in (ev_index or {}).get("figures") or []:
+        ip = fig.get("image_path")
+        if not ip:
+            continue
+        for key in (
+            fig.get("ref_id"),
+            fig.get("display"),
+            (fig.get("ref_id") or "").replace(":", " "),
+            (fig.get("ref_id") or "").replace(":", ""),
+            Path(ip).stem,
+        ):
+            if key:
+                lookup[str(key).strip().lower()] = fig
+    return lookup
+
+
+def _normalize_slide_visual(sl: Dict[str, Any], fig_lookup: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """Tolerate common weak-model schema drift (visual.fig_id without image_path, top-level sl['table'] / sl['table_data'])."""
+    vis = dict(sl.get("visual") or {})
+
+    # 1. Normalize top-level table / table_data or visual.table into visual.table_data
+    if not vis.get("table_data"):
+        raw_tbl = vis.get("table") or sl.get("table_data") or sl.get("table")
+        if isinstance(raw_tbl, dict):
+            headers = raw_tbl.get("headers") or raw_tbl.get("columns") or []
+            rows = raw_tbl.get("rows") or raw_tbl.get("data") or []
+            if headers or rows:
+                vis["table_data"] = {
+                    "headers": list(headers),
+                    "rows": list(rows),
+                    **({"unit_note": raw_tbl["unit_note"]} if raw_tbl.get("unit_note") else {}),
+                }
+                if vis.get("kind") in (None, "", "none"):
+                    vis["kind"] = "table"
+        elif isinstance(raw_tbl, list) and len(raw_tbl) >= 2 and isinstance(raw_tbl[0], list):
+            vis["table_data"] = {"headers": list(raw_tbl[0]), "rows": [list(r) for r in raw_tbl[1:] if isinstance(r, list)]}
+            if vis.get("kind") in (None, "", "none"):
+                vis["kind"] = "table"
+
+    # 2. Resolve visual.fig_id / visual.ref_id / sl.fig_id to extracted image_path when missing or invalid
+    cur_ip = vis.get("image_path")
+    has_valid_ip = bool(cur_ip and Path(cur_ip).is_file())
+    if not has_valid_ip and fig_lookup:
+        cand_keys: List[str] = []
+        for k in (vis.get("fig_id"), vis.get("ref_id"), sl.get("fig_id")):
+            if k:
+                cand_keys.append(str(k).strip().lower())
+                norm_k = re.sub(r"\s+", " ", str(k).strip().lower())
+                m_num = re.match(r"^(?:fig(?:ure)?|extended\s+data\s+fig(?:ure)?|supplementary\s+fig(?:ure)?)\.?\s*[:#]?\s*([s]?\d+[a-z]?)$", norm_k)
+                if m_num:
+                    cand_keys.append(f"fig:{m_num.group(1)}")
+                    cand_keys.append(f"figure {m_num.group(1)}")
+        # Only resolve if slide asks for a figure or explicitly gave fig_id
+        wants_fig = (vis.get("kind") == "figure") or bool(vis.get("fig_id") or sl.get("fig_id"))
+        if wants_fig:
+            for ck in cand_keys:
+                hit = fig_lookup.get(ck)
+                if hit and hit.get("image_path") and Path(hit["image_path"]).is_file():
+                    vis["kind"] = "figure"
+                    vis["image_path"] = hit["image_path"]
+                    if not vis.get("ref_id"):
+                        vis["ref_id"] = hit.get("ref_id")
+                    if not vis.get("caption"):
+                        vis["caption"] = (hit.get("caption") or hit.get("display") or "")[:160]
+                    break
+
+    sl["visual"] = vis
+    return vis
+
+
 def build_pptx_deck(
     plan: Dict[str, Any],
     output_pptx: Path,
@@ -2163,6 +2696,7 @@ def build_pptx_deck(
     auto_split: bool,
     valid_ref_ids: Optional[set] = None,
     case_profile: Optional[Dict[str, Any]] = None,
+    ev_index: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     from pptx import Presentation
     from pptx.dml.color import RGBColor
@@ -2173,6 +2707,7 @@ def build_pptx_deck(
     deck_meta = plan.get("deck_meta") or {}
     language = deck_meta.get("language") or "en"
     min_body_pt = _detect_task_min_font_pt(case_profile)
+    fig_lookup = _build_figure_lookup(ev_index)
 
     slides_spec, splits_log = _maybe_auto_split_slides(plan.get("slides") or [], max_slides, auto_split)
 
@@ -2201,14 +2736,33 @@ def build_pptx_deck(
         language=language,
     )
     safe_font = resolved_font
-    font_override = resolved_font
+    # Theme-font inheritance strategy:
+    # - Placeholder runs omit explicit <a:latin> (ph_font=None) so PowerPoint & LibreOffice inherit theme +mj-lt/+mn-lt cleanly!
+    # - Newly added standalone textboxes/tables/captions/Source/equations use DrawingML '+mn-lt' to inherit template body theme font!
+    ph_font = None if use_template_styling else safe_font
+    standalone_font = "+mn-lt" if use_template_styling else safe_font
+    minor_low = (font_mapping.get("minor_font") or safe_font or "").lower()
+    is_serif_theme = any(h in minor_low for h in _SERIF_HINTS)
+    math_fallback_font = _pick_math_fallback_font(safe_font, env_caps=env_caps, prefer_serif=is_serif_theme)
+    # Populate generic cmap glyph-coverage context for active theme/host font (regular & bold variants)
+    active_probe_font = font_mapping.get("minor_font") or font_mapping.get("major_font") or safe_font
+    _prev_cmap_ctx = dict(_ACTIVE_FONT_CMAP_CONTEXT)
+    _ACTIVE_FONT_CMAP_CONTEXT["regular_cmap"] = get_font_cmap(active_probe_font, bold=False)
+    _ACTIVE_FONT_CMAP_CONTEXT["bold_cmap"] = get_font_cmap(active_probe_font, bold=True) or _ACTIVE_FONT_CMAP_CONTEXT["regular_cmap"]
+    _ACTIVE_FONT_CMAP_CONTEXT["prefer_serif"] = is_serif_theme
+    _ACTIVE_FONT_CMAP_CONTEXT["installed_fonts"] = (env_caps or {}).get("installed_fonts") or None
+    strip_stray_generic = (
+        use_template_styling
+        and (font_mapping.get("major_font") or "").lower() not in ("arial", "calibri")
+        and (font_mapping.get("minor_font") or "").lower() not in ("arial", "calibri")
+    )
     canonical_title = _get_canonical_content_title_spec(prs) if use_template_styling else None
 
     # Built-in theme palette (only used when NO template is given)
     NAVY = (20, 52, 92)
     ACCENT = (37, 99, 166)
     TEXT_DARK = (30, 38, 48)
-    MUTED = (95, 106, 118)
+    MUTED = (68, 80, 94)
     DIVIDER = (210, 218, 228)
 
     slide_logs: List[Dict[str, Any]] = []
@@ -2227,7 +2781,7 @@ def build_pptx_deck(
             starting_deck_edits.append({"slide_id": sl.get("slide_id"), "source_slide_index": src_idx, "action": "kept_unchanged", "original_issue": "none", "resolution": "Kept starting-deck slide unchanged."})
             continue
 
-        vis = sl.get("visual") or {}
+        vis = _normalize_slide_visual(sl, fig_lookup)
         img_path_str = vis.get("image_path")
         img_path = Path(img_path_str) if img_path_str else None
         subpanel_req = (vis.get("subpanel") or "").strip().lower()
@@ -2259,7 +2813,7 @@ def build_pptx_deck(
         is_wide_fig = has_image and img_ar >= WIDE_FIGURE_AR
 
         has_table = bool(vis.get("kind") == "table" and vis.get("table_data"))
-        right_bullets = sl.get("right_column_bullets") or []
+        right_bullets = [b.strip() for b in (sl.get("right_column_bullets") or []) if b and b.strip()]
         has_right_col = bool(right_bullets)
         equations = sl.get("equations") or []
 
@@ -2268,7 +2822,14 @@ def build_pptx_deck(
         title_text = (sl.get("title") or "").strip()
         claim_text = (sl.get("claim") or "").strip()
         bullets = [b.strip() for b in (sl.get("bullets") or []) if b and b.strip()]
-        ev_footer = _format_evidence_footer(sl)
+        planned_bullets_count = len(bullets) + len(right_bullets)
+        # ZERO silent loss: if a slide also has a figure or table alongside right_column_bullets, merge them into bullets cleanly!
+        if has_right_col and (has_image or has_table):
+            bullets = bullets + right_bullets
+            right_bullets = []
+            has_right_col = False
+        max_source_chars = 84 if slide_w_in < 11.0 else 108
+        ev_footer = _format_evidence_footer(sl, max_chars=max_source_chars)
         notes_text = _format_notes(sl.get("notes"))
 
         is_updating_existing = (
@@ -2339,23 +2900,48 @@ def build_pptx_deck(
                 existing_table_shape = None
 
         safe_bottom_in = _compute_safe_bottom_in(prs, layout) if use_template_styling else (slide_h_in - 0.55)
-        source_bar_h = 0.34
-        content_bottom_in = safe_bottom_in - source_bar_h - 0.08
+        source_bar_h = 0.38
+        content_bottom_in = safe_bottom_in - source_bar_h - 0.14
         overflow_flag = False
         used_font_pt = 16.0
         arrangement = "standard"
+        evicted_bullets_count = 0
+        omitted_table_rows_count = 0
+        rendered_right_col_count = 0
+        rendered_equations_count = 0
+
+        def _append_backup_bullets_to_notes(extra_bullets: List[str]) -> None:
+            nonlocal notes_text, evicted_bullets_count
+            if not extra_bullets:
+                return
+            evicted_bullets_count += len(extra_bullets)
+            prose = "; ".join(_strip_bullet_prefix(b) for b in extra_bullets if b.strip())
+            if not prose:
+                return
+            block = f"[Q&A Backup] Additional supporting detail: {prose}"
+            notes_text = f"{notes_text}\n\n{block}" if notes_text else block
 
         def _append_omitted_rows_to_notes(omitted: List[List[Any]], headers_list: List[Any]) -> None:
-            nonlocal notes_text
+            nonlocal notes_text, omitted_table_rows_count
             if not omitted:
                 return
+            omitted_table_rows_count += len(omitted)
+            total_planned_r = len((vis.get("table_data") or {}).get("rows") or [])
+            kept_r = max(0, total_planned_r - len(omitted))
+            # Sync table_subset_note immediately so evidence_map.json NEVER falsely claims 'Full Table'!
+            vis["table_subset_note"] = (
+                f"Showing {kept_r} of {total_planned_r} planned data rows on-slide ({len(omitted)} secondary row(s) moved to speaker notes)."
+            )
             hdr_str = " | ".join(str(h) for h in headers_list) if headers_list else ""
             row_lines = [" | ".join(str(c) for c in r) for r in omitted]
-            block = "[Additional Table Rows (moved to speaker notes to preserve >=14pt readability)]\n"
+            block = "[Q&A Backup] Additional table rows moved off-slide due to height cap:\n"
             if hdr_str:
                 block += hdr_str + "\n"
             block += "\n".join(row_lines)
             notes_text = f"{notes_text}\n\n{block}" if notes_text else block
+            warnings.append(
+                f"{sl.get('slide_id')}: omitted {len(omitted)}/{total_planned_r} table data row(s) to notes; condense top text or split table across 2 slides."
+            )
 
         # --- Built-in clean academic layout ---
         if mode == "builtin_clean":
@@ -2401,7 +2987,7 @@ def build_pptx_deck(
                 ttf = t_tb.text_frame
                 ttf.word_wrap = True
                 tp = ttf.paragraphs[0]
-                t_pt = 26 if len(title_text) <= 58 else (22 if len(title_text) <= 85 else MIN_TITLE_PT)
+                t_pt, _ = _fit_title_geometry_and_pt(prs, slide, None, title_text, 0.6, 0.30, slide_w_in - 1.2, 0.75, role)
                 _write_math_runs_to_paragraph(tp, title_text, font_pt=t_pt, font_name=safe_font, bold=True, color_rgb=NAVY)
 
                 rule = slide.shapes.add_shape(1, Inches(0.6), Inches(1.10), Inches(slide_w_in - 1.2), Inches(0.03))
@@ -2410,7 +2996,7 @@ def build_pptx_deck(
                 rule.line.fill.background()
 
                 content_top = 1.26
-                eq_band_h = (0.58 + 0.36 * max(0, len(equations[:3]) - 1)) if equations else 0.0
+                eq_band_h = _estimate_equations_band_height_in(equations, slide_w_in - 1.2) if equations else 0.0
                 eff_bottom = content_bottom_in - (eq_band_h + 0.12 if eq_band_h else 0.0)
                 content_h = max(1.8, eff_bottom - content_top)
 
@@ -2418,17 +3004,19 @@ def build_pptx_deck(
                     cap_text = _concise_caption(vis.get("caption") or "", max_chars=112)
                     if vis.get("is_schematic") and cap_text and "schematic" not in cap_text.lower() and "示意" not in cap_text:
                         cap_text = _concise_caption(f"[Schematic] {cap_text}", max_chars=112)
-                    cap_h = 0.50 if cap_text else 0.0
+                    cap_h = 0.62 if cap_text else 0.0
                     full_w = slide_w_in - 1.2
 
                     if is_wide_fig:
                         arrangement = f"top_bottom_wide(ar={img_ar})"
                         top_h, body_pt, overflow_flag, kept_tb = _compute_tight_top_text_height(
-                            claim_text, bullets[:2], full_w, min_h_in=0.68, max_h_in=content_h * 0.34, start_pt=15.0, for_table=False
+                            claim_text, bullets[:3], full_w, min_h_in=0.68, max_h_in=content_h * 0.39, start_pt=15.0, for_table=False
                         )
+                        if len(kept_tb) < len(bullets):
+                            _append_backup_bullets_to_notes(bullets[len(kept_tb):])
                         used_font_pt = body_pt
                         b_tb = slide.shapes.add_textbox(Inches(0.6), Inches(content_top), Inches(full_w), Inches(top_h))
-                        _populate_text_frame(b_tb.text_frame, claim_text, kept_tb, body_pt, safe_font, claim_color_rgb=ACCENT, body_color_rgb=TEXT_DARK, para_gap_pt=4.0)
+                        _populate_text_frame(b_tb.text_frame, claim_text, kept_tb, body_pt, safe_font, claim_color_rgb=ACCENT, body_color_rgb=TEXT_DARK, para_gap_pt=3.5)
 
                         pic_top = content_top + top_h + 0.10
                         pic_h = max(1.8, eff_bottom - pic_top - cap_h - 0.06)
@@ -2449,7 +3037,7 @@ def build_pptx_deck(
                         pic_h = max(1.8, content_h - cap_h - 0.08)
                         _, pt_y, _, pf_h = _add_picture_fit_contain(slide, img_path, right_l, content_top, right_w, pic_h)
                         if cap_text:
-                            _add_caption_or_source_box(slide, _concise_caption(cap_text, max_chars=82), right_l, pt_y + pf_h + 0.04, right_w, cap_h, safe_font, font_pt=MIN_CAPTION_PT, italic=True)
+                            _add_caption_or_source_box(slide, _concise_caption(cap_text, max_chars=108), right_l, pt_y + pf_h + 0.04, right_w, cap_h, safe_font, font_pt=MIN_CAPTION_PT, italic=True)
                 elif has_table:
                     arrangement = "table_top_bottom"
                     full_w = slide_w_in - 1.2
@@ -2461,10 +3049,11 @@ def build_pptx_deck(
                     _populate_text_frame(b_tb.text_frame, claim_text, kept_tb, body_pt, safe_font, claim_color_rgb=ACCENT, body_color_rgb=TEXT_DARK, para_gap_pt=4.0)
                     tbl_top = content_top + top_h + 0.14
                     cap_text = _concise_caption(vis.get("caption") or vis.get("table_data", {}).get("unit_note") or "", max_chars=112)
-                    cap_h = 0.44 if cap_text else 0.0
+                    cap_h = 0.50 if cap_text else 0.0
                     tbl_h = max(1.6, eff_bottom - tbl_top - cap_h - 0.10)
                     ov2, _, actual_tbl_h, omitted_rows = _add_clean_table(
-                        slide, vis["table_data"], 0.6, tbl_top, full_w, tbl_h, safe_font, header_rgb=NAVY, min_table_pt=min_body_pt
+                        slide, vis["table_data"], 0.6, tbl_top, full_w, tbl_h, safe_font, header_rgb=NAVY, min_table_pt=min_body_pt,
+                        referenced_text=f"{claim_text} {' '.join(bullets)} {notes_text}",
                     )
                     _append_omitted_rows_to_notes(omitted_rows, vis["table_data"].get("headers") or [])
                     overflow_flag = ov1 or ov2
@@ -2482,6 +3071,7 @@ def build_pptx_deck(
                     _populate_text_frame(ltb.text_frame, claim_text, bullets, used_font_pt, safe_font, claim_color_rgb=ACCENT, body_color_rgb=TEXT_DARK, para_gap_pt=9.0)
                     rtb = slide.shapes.add_textbox(Inches(0.6 + col_w + 0.4), Inches(content_top), Inches(col_w), Inches(content_h))
                     _populate_text_frame(rtb.text_frame, "", right_bullets, used_font_pt, safe_font, body_color_rgb=TEXT_DARK, para_gap_pt=9.0)
+                    rendered_right_col_count = len(right_bullets)
                 else:
                     arrangement = "single_column_balanced"
                     start_pt = 19.5 if len(bullets) <= 3 else 18.0
@@ -2492,12 +3082,13 @@ def build_pptx_deck(
                     _populate_text_frame(b_tb.text_frame, claim_text, bullets, body_pt, safe_font, claim_color_rgb=ACCENT, body_color_rgb=TEXT_DARK, para_gap_pt=gap_pt)
 
                 if eq_band_h > 0:
-                    eq_res = _add_equations_band(slide, equations, 0.6, eff_bottom + 0.08, slide_w_in - 1.2, eq_band_h, safe_font, accent_rgb=NAVY)
+                    eq_res = _add_equations_band(slide, equations, 0.6, eff_bottom + 0.08, slide_w_in - 1.2, eq_band_h, safe_font, accent_rgb=NAVY, math_fallback_font=math_fallback_font)
+                    rendered_equations_count = len(eq_res)
                     equations_log.append({"slide_id": sl.get("slide_id"), "equations": eq_res})
 
             if ev_footer:
-                _add_caption_or_source_box(slide, ev_footer[:160], 0.6, slide_h_in - 0.46, slide_w_in - 1.8, 0.34, safe_font, font_pt=MIN_SOURCE_PT, is_source_line=True)
-            _add_caption_or_source_box(slide, f"{s_idx} / {len(slides_spec)}", slide_w_in - 1.15, slide_h_in - 0.46, 0.65, 0.34, safe_font, font_pt=MIN_SOURCE_PT, is_source_line=True)
+                _add_caption_or_source_box(slide, ev_footer, 0.6, slide_h_in - 0.48, slide_w_in - 1.85, source_bar_h, safe_font, font_pt=MIN_SOURCE_PT, is_source_line=True)
+            _add_caption_or_source_box(slide, f"{s_idx} / {len(slides_spec)}", slide_w_in - 1.15, slide_h_in - 0.48, 0.65, source_bar_h, safe_font, font_pt=MIN_SOURCE_PT, is_source_line=True)
 
         # --- Template-preserving & Starting-deck adaptation mode ---
         else:
@@ -2520,26 +3111,38 @@ def build_pptx_deck(
                 bar_text = (sl.get("metric_strip") or ev_footer or "").strip()
                 if bar_text:
                     bar_pt = max(MIN_METRIC_STRIP_PT, min_body_pt) if is_metric_strip else MIN_SOURCE_PT
-                    # Compact single-line Source bar to 0.34 in at bottom so figures/tables above reclaim vertical space!
+                    # Render full metric_strip cleanly across 1-2 lines (never silently chop at 96 chars)
+                    bar_display = _concise_caption(bar_text, max_chars=165 if is_metric_strip else max_source_chars)
+                    bar_lines = max(1, estimate_text_lines(bar_display, max(1.5, cw - 0.16), bar_pt))
                     if is_metric_strip:
-                        bar_h = max(ch, 0.38)
+                        bar_h = max(ch, 0.40 if bar_lines == 1 else 0.68)
                         bar_t = min(ct, safe_bottom_in - bar_h)
                     else:
-                        bar_h = min(ch, 0.36) if ch > 0.42 else max(ch, 0.32)
+                        bar_h = max(min(ch, 0.40) if ch > 0.44 else ch, 0.38)
                         bar_t = safe_bottom_in - bar_h
-                    if bar_t > slide_h_in * 0.68:
-                        content_bottom_in = min(content_bottom_in, bar_t - 0.12)
+                    if bar_t > slide_h_in * 0.64:
+                        content_bottom_in = min(content_bottom_in, bar_t - 0.14)
                     _set_shape_bounds(cph, cl, bar_t, cw, bar_h)
+                    cph_bg = _get_background_rgb_behind(prs, slide, cl, bar_t, cw, bar_h)
+                    try:
+                        if cph.fill and cph.fill.type == 1 and cph.fill.fore_color and cph.fill.fore_color.rgb is not None:
+                            fc = cph.fill.fore_color.rgb
+                            cph_bg = (int(fc[0]), int(fc[1]), int(fc[2]))
+                    except Exception:
+                        pass
+                    cph_fg = pick_high_contrast_text_rgb(cph_bg, preferred_dark=(24, 38, 56), preferred_light=(255, 255, 255))
                     _populate_text_frame(
                         cph.text_frame,
                         "",
-                        [_concise_caption(bar_text, max_chars=115 if is_metric_strip else 150)],
+                        [bar_display],
                         bar_pt,
-                        font_override,
+                        ph_font,
+                        body_color_rgb=None if is_updating_existing else cph_fg,
                         use_native_bullets=False,
                         para_gap_pt=2.0,
                         preserve_run_style=is_updating_existing,
                         strip_bullet_prefix_for_all=True,
+                        strip_generic_font=strip_stray_generic,
                     )
                     used_citation_ph = True
                 else:
@@ -2563,13 +3166,7 @@ def build_pptx_deck(
                         tw = canonical_title["width_in"]
                         th = canonical_title["height_in"]
                         _set_shape_bounds(title_ph, tl, tt, tw, th)
-                start_t_pt = 34.0 if role == "title" else 26.0
-                t_pt = start_t_pt
-                while t_pt > MIN_TITLE_PT:
-                    ov, _, _ = estimate_box_overflow([(title_text, t_pt, True)], tw, th, line_spacing=1.18)
-                    if not ov:
-                        break
-                    t_pt -= 2.0
+                t_pt, th = _fit_title_geometry_and_pt(prs, slide, title_ph, title_text, tl, tt, tw, th, role)
                 fallback_t_style = (canonical_title or {}).get("title_style") if (role != "title" and not is_updating_existing) else None
                 dark_title_bg = _is_dark_background_behind(prs, slide, tl, tt, tw, th)
                 _update_title_run_level(
@@ -2579,8 +3176,9 @@ def build_pptx_deck(
                     align=target_align,
                     preserve_style=is_updating_existing,
                     fallback_style=fallback_t_style,
-                    font_name=font_override,
+                    font_name=ph_font,
                     force_light_color=dark_title_bg,
+                    strip_generic_font=strip_stray_generic,
                 )
                 if is_updating_existing:
                     starting_deck_edits.append(
@@ -2590,11 +3188,21 @@ def build_pptx_deck(
                 tb = slide.shapes.add_textbox(Inches(0.6), Inches(0.32), Inches(slide_w_in - 1.2), Inches(0.78))
                 tb.text_frame.word_wrap = True
                 p = tb.text_frame.paragraphs[0]
-                _write_math_runs_to_paragraph(p, title_text, font_pt=24.0, font_name=font_override, bold=True)
+                t_pt, _ = _fit_title_geometry_and_pt(prs, slide, None, title_text, 0.6, 0.32, slide_w_in - 1.2, 0.78, role)
+                t_fg = pick_high_contrast_text_rgb(_get_background_rgb_behind(prs, slide, 0.6, 0.32, slide_w_in - 1.2, 0.78), preferred_dark=(20, 42, 72))
+                _write_math_runs_to_paragraph(p, title_text, font_pt=t_pt, font_name=standalone_font, bold=True, color_rgb=t_fg)
 
-            # Reserve equation callout strip height if equations provided on content slides
-            eq_band_h = (0.58 + 0.36 * max(0, len(equations[:3]) - 1)) if (equations and role != "title") else 0.0
-            eff_content_bottom = content_bottom_in - (eq_band_h + 0.12 if eq_band_h else 0.0)
+            # Reserve equation callout strip & optional standalone metric strip height on content slides
+            eq_band_h = _estimate_equations_band_height_in(equations, slide_w_in - 1.10) if (equations and role != "title") else 0.0
+            standalone_metric_text = (sl.get("metric_strip") or "").strip() if (role != "title" and not used_citation_ph) else ""
+            metric_display_text = _concise_caption(standalone_metric_text, max_chars=165) if standalone_metric_text else ""
+            if metric_display_text:
+                m_pt = max(MIN_METRIC_STRIP_PT, min_body_pt)
+                m_lines = max(1, estimate_text_lines(metric_display_text, max(2.0, slide_w_in - 1.40), m_pt))
+                metric_band_h = 0.44 if m_lines == 1 else 0.72
+            else:
+                metric_band_h = 0.0
+            eff_content_bottom = content_bottom_in - (eq_band_h + 0.12 if eq_band_h else 0.0) - (metric_band_h + 0.10 if metric_band_h else 0.0)
 
             # 2. Title / Cover slide (deduplicated + non-overlapping fallback when template lacks subtitle PH)
             if role == "title" or hint == "title":
@@ -2614,19 +3222,22 @@ def build_pptx_deck(
                     _set_shape_bounds(target_ph, sl_l, sl_t, sl_w, sl_h)
                     sub_pt, overflow_flag, _, _ = _choose_fitting_body_font(sub_claim, meta_lines, sl_w, sl_h, start_pt=17.0, min_pt=max(14.0, min_body_pt))
                     used_font_pt = sub_pt
-                    dark_cover_bg = _is_dark_background_behind(prs, slide, sl_l, sl_t, sl_w, sl_h)
+                    cover_bg = _get_background_rgb_behind(prs, slide, sl_l, sl_t, sl_w, sl_h)
+                    cover_claim_fg = pick_high_contrast_text_rgb(cover_bg, preferred_dark=(24, 38, 56), preferred_light=(241, 245, 249))
+                    cover_body_fg = pick_high_contrast_text_rgb(cover_bg, preferred_dark=(48, 60, 76), preferred_light=(226, 232, 240))
                     _populate_text_frame(
                         target_ph.text_frame,
                         sub_claim,
                         meta_lines,
                         sub_pt,
-                        font_override,
-                        claim_color_rgb=(241, 245, 249) if dark_cover_bg else None,
-                        body_color_rgb=(203, 213, 225) if dark_cover_bg else None,
+                        ph_font,
+                        claim_color_rgb=cover_claim_fg,
+                        body_color_rgb=cover_body_fg,
                         use_native_bullets=False,
                         para_gap_pt=6.0,
                         preserve_run_style=is_updating_existing,
                         strip_bullet_prefix_for_all=True,
+                        strip_generic_font=strip_stray_generic,
                     )
                     if is_updating_existing:
                         starting_deck_edits.append(
@@ -2637,10 +3248,10 @@ def build_pptx_deck(
                     # compact title upper-band so subtitle/meta textbox sits strictly BELOW with zero overlap!
                     if title_ph is not None:
                         tl, tt, tw, th, _ = gmap[id(title_ph)]
-                        new_tt = min(tt, 1.25)
-                        new_th = min(th, 2.05)
+                        new_tt = min(tt, 1.10)
+                        new_th = min(th, 2.25)
                         _set_shape_bounds(title_ph, tl, new_tt, tw, new_th)
-                        sub_top = new_tt + new_th + 0.25
+                        sub_top = new_tt + new_th + 0.32
                         sub_left = tl
                         sub_w = tw
                     else:
@@ -2651,7 +3262,9 @@ def build_pptx_deck(
                     tb = slide.shapes.add_textbox(Inches(sub_left), Inches(sub_top), Inches(sub_w), Inches(sub_h))
                     sub_pt, overflow_flag, _, _ = _choose_fitting_body_font(sub_claim, meta_lines, sub_w, sub_h, start_pt=16.5, min_pt=max(14.0, min_body_pt))
                     used_font_pt = sub_pt
-                    _populate_text_frame(tb.text_frame, sub_claim, meta_lines, sub_pt, font_override, use_native_bullets=False, para_gap_pt=7.0, strip_bullet_prefix_for_all=True)
+                    sub_bg = _get_background_rgb_behind(prs, slide, sub_left, sub_top, sub_w, sub_h)
+                    sub_fg = pick_high_contrast_text_rgb(sub_bg, preferred_dark=(24, 38, 56), preferred_light=(241, 245, 249))
+                    _populate_text_frame(tb.text_frame, sub_claim, meta_lines, sub_pt, standalone_font, claim_color_rgb=sub_fg, body_color_rgb=sub_fg, use_native_bullets=False, para_gap_pt=7.0, strip_bullet_prefix_for_all=True)
                     from pptx.enum.text import PP_ALIGN
 
                     for p in tb.text_frame.paragraphs:
@@ -2663,7 +3276,7 @@ def build_pptx_deck(
                 cap_text = _concise_caption(vis.get("caption") or "", max_chars=112)
                 if vis.get("is_schematic") and cap_text and "schematic" not in cap_text.lower() and "示意" not in cap_text:
                     cap_text = _concise_caption(f"[Schematic] {cap_text}", max_chars=112)
-                cap_h = 0.50 if cap_text else 0.0
+                cap_h = 0.62 if cap_text else 0.0
 
                 # Determine unified content box (left, top, width, height) from template placeholders
                 if body_phs and pic_phs:
@@ -2685,19 +3298,18 @@ def build_pptx_deck(
                         is_obj_ph = bph.placeholder_format.type == _PP_PH.OBJECT
                         pic_phs[0]._element.getparent().remove(pic_phs[0]._element)
                         top_h, body_pt, overflow_flag, kept_tb = _compute_tight_top_text_height(
-                            claim_text, bullets[:2], full_w, min_h_in=0.68, max_h_in=full_h * 0.33, start_pt=15.0, for_table=False
+                            claim_text, bullets[:3], full_w, min_h_in=0.60, max_h_in=full_h * 0.30, start_pt=14.5, for_table=False
                         )
                         if len(kept_tb) < len(bullets):
-                            extra_b = "\n".join(f"- {b}" for b in bullets[len(kept_tb):])
-                            notes_text = f"{notes_text}\n\n[Additional Bullets (moved to notes to maximize figure area)]\n{extra_b}" if notes_text else extra_b
+                            _append_backup_bullets_to_notes(bullets[len(kept_tb):])
                         used_font_pt = body_pt
                         _set_shape_bounds(bph, full_l, full_t, full_w, top_h)
-                        _populate_text_frame(bph.text_frame, claim_text, kept_tb, body_pt, font_override, use_native_bullets=is_obj_ph, para_gap_pt=4.0, preserve_run_style=is_updating_existing)
+                        _populate_text_frame(bph.text_frame, claim_text, kept_tb, body_pt, ph_font, use_native_bullets=is_obj_ph, para_gap_pt=2.5, preserve_run_style=is_updating_existing, strip_generic_font=strip_stray_generic)
                         pic_top = full_t + top_h + 0.10
                         pic_h = max(1.4, eff_content_bottom - pic_top - cap_h - 0.06)
                         _, iy, _, ih = _add_picture_fit_contain(slide, img_path, full_l, pic_top, full_w, pic_h)
                         if cap_text:
-                            _add_caption_or_source_box(slide, cap_text, full_l, min(eff_content_bottom - cap_h, iy + ih + 0.04), full_w, cap_h, font_override, font_pt=MIN_CAPTION_PT, italic=True)
+                            _add_caption_or_source_box(slide, cap_text, full_l, min(eff_content_bottom - cap_h, iy + ih + 0.04), full_w, cap_h, standalone_font, font_pt=MIN_CAPTION_PT, italic=True)
                     else:
                         arrangement = f"template_picture_slot(ar={img_ar})"
                         bph = body_phs[0]
@@ -2707,13 +3319,13 @@ def build_pptx_deck(
                         _set_shape_bounds(bph, bl, bt, bw, bh_eff)
                         body_pt, overflow_flag, _, _ = _choose_fitting_body_font(claim_text, bullets, bw, bh_eff, start_pt=16.5, min_pt=min_body_pt)
                         used_font_pt = body_pt
-                        _populate_text_frame(bph.text_frame, claim_text, bullets, body_pt, font_override, use_native_bullets=is_obj_ph, para_gap_pt=7.5, preserve_run_style=is_updating_existing)
+                        _populate_text_frame(bph.text_frame, claim_text, bullets, body_pt, ph_font, use_native_bullets=is_obj_ph, para_gap_pt=7.0, preserve_run_style=is_updating_existing, strip_generic_font=strip_stray_generic)
 
                         ph_eff = min(ph_in, max(1.6, eff_content_bottom - pt_in))
                         pph._element.getparent().remove(pph._element)
                         _, iy, _, ih = _add_picture_fit_contain(slide, img_path, pl, pt_in, pw_in, max(1.3, ph_eff - cap_h - 0.06))
                         if cap_text:
-                            _add_caption_or_source_box(slide, _concise_caption(cap_text, max_chars=82), pl, min(eff_content_bottom - cap_h, iy + ih + 0.04), pw_in, cap_h, font_override, font_pt=MIN_CAPTION_PT, italic=True)
+                            _add_caption_or_source_box(slide, _concise_caption(cap_text, max_chars=108), pl, min(eff_content_bottom - cap_h, iy + ih + 0.04), pw_in, cap_h, standalone_font, font_pt=MIN_CAPTION_PT, italic=True)
 
                 elif len(body_phs) >= 2:
                     lph, rph = body_phs[0], body_phs[1]
@@ -2735,19 +3347,18 @@ def build_pptx_deck(
                     if is_wide_fig:
                         arrangement = f"two_body_to_top_bottom_wide(ar={img_ar})"
                         top_h, body_pt, overflow_flag, kept_tb = _compute_tight_top_text_height(
-                            claim_text, bullets[:2], full_w, min_h_in=0.68, max_h_in=full_h * 0.33, start_pt=15.0, for_table=False
+                            claim_text, bullets[:3], full_w, min_h_in=0.60, max_h_in=full_h * 0.30, start_pt=14.5, for_table=False
                         )
                         if len(kept_tb) < len(bullets):
-                            extra_b = "\n".join(f"- {b}" for b in bullets[len(kept_tb):])
-                            notes_text = f"{notes_text}\n\n[Additional Bullets (moved to notes to maximize figure area)]\n{extra_b}" if notes_text else extra_b
+                            _append_backup_bullets_to_notes(bullets[len(kept_tb):])
                         used_font_pt = body_pt
                         _set_shape_bounds(lph, full_l, full_t, full_w, top_h)
-                        _populate_text_frame(lph.text_frame, claim_text, kept_tb, body_pt, font_override, use_native_bullets=is_obj_ph, para_gap_pt=4.0, preserve_run_style=is_updating_existing)
+                        _populate_text_frame(lph.text_frame, claim_text, kept_tb, body_pt, ph_font, use_native_bullets=is_obj_ph, para_gap_pt=2.5, preserve_run_style=is_updating_existing, strip_generic_font=strip_stray_generic)
                         pic_top = full_t + top_h + 0.10
                         pic_h = max(1.4, eff_content_bottom - pic_top - cap_h - 0.06)
                         _, iy, _, ih = _add_picture_fit_contain(slide, img_path, full_l, pic_top, full_w, pic_h)
                         if cap_text:
-                            _add_caption_or_source_box(slide, cap_text, full_l, min(eff_content_bottom - cap_h, iy + ih + 0.04), full_w, cap_h, font_override, font_pt=MIN_CAPTION_PT, italic=True)
+                            _add_caption_or_source_box(slide, cap_text, full_l, min(eff_content_bottom - cap_h, iy + ih + 0.04), full_w, cap_h, standalone_font, font_pt=MIN_CAPTION_PT, italic=True)
                     else:
                         arrangement = f"two_body_left_right_dynamic(ar={img_ar})"
                         # Dynamic 42% text / 58% figure width split for high figure PPI
@@ -2758,75 +3369,93 @@ def build_pptx_deck(
                         _set_shape_bounds(lph, full_l, full_t, new_lw, full_h)
                         body_pt, overflow_flag, _, _ = _choose_fitting_body_font(claim_text, bullets, new_lw, full_h, start_pt=16.5, min_pt=min_body_pt)
                         used_font_pt = body_pt
-                        _populate_text_frame(lph.text_frame, claim_text, bullets, body_pt, font_override, use_native_bullets=is_obj_ph, para_gap_pt=7.5, preserve_run_style=is_updating_existing)
+                        _populate_text_frame(lph.text_frame, claim_text, bullets, body_pt, ph_font, use_native_bullets=is_obj_ph, para_gap_pt=7.0, preserve_run_style=is_updating_existing, strip_generic_font=strip_stray_generic)
                         _, iy, _, ih = _add_picture_fit_contain(slide, img_path, new_rl, full_t, new_rw, max(1.4, full_h - cap_h - 0.06))
                         if cap_text:
-                            _add_caption_or_source_box(slide, _concise_caption(cap_text, max_chars=82), new_rl, min(eff_content_bottom - cap_h, iy + ih + 0.04), new_rw, cap_h, font_override, font_pt=MIN_CAPTION_PT, italic=True)
+                            _add_caption_or_source_box(slide, _concise_caption(cap_text, max_chars=108), new_rl, min(eff_content_bottom - cap_h, iy + ih + 0.04), new_rw, cap_h, standalone_font, font_pt=MIN_CAPTION_PT, italic=True)
 
                 elif body_phs:
-                    # Single body placeholder (e.g., 4:3 minimal template!) -> aspect-ratio-driven top-bottom OR 42/58 left-right
+                    # Single body placeholder (e.g., 4:3 minimal template!) -> aspect-ratio-driven top-bottom OR dynamic left-right
                     bph = body_phs[0]
                     is_obj_ph = bph.placeholder_format.type == _PP_PH.OBJECT
                     orig_l, orig_t, orig_w, orig_bh, _ = gmap[id(bph)]
-                    orig_h = min(orig_bh, max(2.0, eff_content_bottom - orig_t))
+                    orig_h = min(orig_bh, max(2.0, eff_content_bottom - orig_t - 0.06))
 
-                    if is_wide_fig:
-                        arrangement = f"single_body_top_bottom_wide(ar={img_ar})"
+                    # On narrow canvases, try left-right first for non-wide figures; if bullets overflow even at 50% width,
+                    # fall back to full-width top-bottom BEFORE ever evicting bullets to notes!
+                    force_top_bottom_for_fit = False
+                    if not is_wide_fig:
+                        gap_x_chk = 0.24
+                        lw_chk = (orig_w - gap_x_chk) * 0.50
+                        _, ov_chk, _, _ = _choose_fitting_body_font(claim_text, bullets, lw_chk, orig_h, start_pt=14.5, min_pt=min_body_pt, para_gap_pt=3.5)
+                        if ov_chk:
+                            tb_h_chk, _, tb_ov_chk, _ = _compute_tight_top_text_height(
+                                claim_text, bullets[:3], orig_w, min_h_in=0.68, max_h_in=orig_h * 0.42, start_pt=14.5, for_table=False
+                            )
+                            if (eff_content_bottom - (orig_t + tb_h_chk + 0.10) - cap_h - 0.06) >= 1.85 and not tb_ov_chk:
+                                force_top_bottom_for_fit = True
+
+                    if is_wide_fig or force_top_bottom_for_fit:
+                        arrangement = (
+                            f"single_body_top_bottom_wide(ar={img_ar})"
+                            if is_wide_fig
+                            else f"single_body_top_bottom_fit(ar={img_ar})"
+                        )
                         top_h, body_pt, overflow_flag, kept_tb = _compute_tight_top_text_height(
-                            claim_text, bullets[:2], orig_w, min_h_in=0.68, max_h_in=orig_h * 0.35, start_pt=14.5, for_table=False
+                            claim_text, bullets[:3], orig_w, min_h_in=0.58, max_h_in=orig_h * 0.30, start_pt=14.5, for_table=False
                         )
                         if len(kept_tb) < len(bullets):
-                            extra_b = "\n".join(f"- {b}" for b in bullets[len(kept_tb):])
-                            notes_text = f"{notes_text}\n\n[Additional Bullets (moved to notes to maximize figure area)]\n{extra_b}" if notes_text else extra_b
+                            _append_backup_bullets_to_notes(bullets[len(kept_tb):])
                         used_font_pt = body_pt
                         _set_shape_bounds(bph, orig_l, orig_t, orig_w, top_h)
-                        _populate_text_frame(bph.text_frame, claim_text, kept_tb, body_pt, font_override, use_native_bullets=is_obj_ph, para_gap_pt=3.5, preserve_run_style=is_updating_existing)
+                        _populate_text_frame(bph.text_frame, claim_text, kept_tb, body_pt, ph_font, use_native_bullets=is_obj_ph, para_gap_pt=2.5, preserve_run_style=is_updating_existing, strip_generic_font=strip_stray_generic)
                         pic_top = orig_t + top_h + 0.10
                         pic_h = max(1.4, eff_content_bottom - pic_top - cap_h - 0.06)
                         _, iy, _, ih = _add_picture_fit_contain(slide, img_path, orig_l, pic_top, orig_w, pic_h)
                         if cap_text:
-                            _add_caption_or_source_box(slide, _concise_caption(cap_text, max_chars=96), orig_l, min(eff_content_bottom - cap_h, iy + ih + 0.04), orig_w, cap_h, font_override, font_pt=MIN_CAPTION_PT, italic=True)
+                            _add_caption_or_source_box(slide, _concise_caption(cap_text, max_chars=104), orig_l, min(eff_content_bottom - cap_h, iy + ih + 0.04), orig_w, cap_h, standalone_font, font_pt=MIN_CAPTION_PT, italic=True)
                     else:
                         arrangement = f"single_body_left_right_dynamic(ar={img_ar})"
                         gap_x = 0.24
                         left_frac = 0.43
                         left_w = (orig_w - gap_x) * left_frac
-                        body_pt, overflow_flag, _, _ = _choose_fitting_body_font(claim_text, bullets, left_w, orig_h, start_pt=15.5, min_pt=min_body_pt)
-                        # On narrower 4:3 canvases, expand text column to 50% and tighten paragraph gap if bullets overflow at 14pt
-                        para_gap = 6.5
+                        para_gap = 6.0
+                        body_pt, overflow_flag, _, _ = _choose_fitting_body_font(claim_text, bullets, left_w, orig_h, start_pt=15.5, min_pt=min_body_pt, para_gap_pt=para_gap)
                         if overflow_flag and orig_w < 9.5:
                             left_frac = 0.50
                             left_w = (orig_w - gap_x) * left_frac
-                            body_pt, overflow_flag, _, _ = _choose_fitting_body_font(claim_text, bullets, left_w, orig_h, start_pt=14.5, min_pt=min_body_pt)
-                            para_gap = 4.0
-                        # If STILL overflowing at 14pt in left column, keep bullets that fit cleanly and move overflow bullets to notes
+                            para_gap = 3.5
+                            body_pt, overflow_flag, _, _ = _choose_fitting_body_font(claim_text, bullets, left_w, orig_h, start_pt=14.5, min_pt=min_body_pt, para_gap_pt=para_gap)
+                        # Only trim as last resort, keeping >=2 bullets whenever available
                         shown_bullets = list(bullets)
-                        if overflow_flag and len(shown_bullets) > 1:
-                            while overflow_flag and len(shown_bullets) > 1:
-                                moved_b = shown_bullets.pop()
-                                notes_text = f"{notes_text}\n\n[Additional Detail (moved to notes to prevent overflow)]\n- {moved_b}" if notes_text else moved_b
-                                body_pt, overflow_flag, _, _ = _choose_fitting_body_font(claim_text, shown_bullets, left_w, orig_h, start_pt=14.5, min_pt=min_body_pt)
+                        moved_overflow: List[str] = []
+                        min_keep = min(2, len(shown_bullets))
+                        while overflow_flag and len(shown_bullets) > min_keep:
+                            moved_overflow.insert(0, shown_bullets.pop())
+                            body_pt, overflow_flag, _, _ = _choose_fitting_body_font(claim_text, shown_bullets, left_w, orig_h, start_pt=14.5, min_pt=min_body_pt, para_gap_pt=3.0)
+                        if moved_overflow:
+                            _append_backup_bullets_to_notes(moved_overflow)
                         right_l = orig_l + left_w + gap_x
                         right_w = max(1.8, orig_w - left_w - gap_x)
                         _set_shape_bounds(bph, orig_l, orig_t, left_w, orig_h)
                         used_font_pt = body_pt
-                        _populate_text_frame(bph.text_frame, claim_text, shown_bullets, body_pt, font_override, use_native_bullets=is_obj_ph, para_gap_pt=para_gap, preserve_run_style=is_updating_existing)
+                        _populate_text_frame(bph.text_frame, claim_text, shown_bullets, body_pt, ph_font, use_native_bullets=is_obj_ph, para_gap_pt=para_gap, preserve_run_style=is_updating_existing, strip_generic_font=strip_stray_generic)
                         _, iy, _, ih = _add_picture_fit_contain(slide, img_path, right_l, orig_t, right_w, max(1.4, orig_h - cap_h - 0.06))
                         if cap_text:
-                            _add_caption_or_source_box(slide, _concise_caption(cap_text, max_chars=74), right_l, min(eff_content_bottom - cap_h, iy + ih + 0.04), right_w, cap_h, font_override, font_pt=MIN_CAPTION_PT, italic=True)
+                            _add_caption_or_source_box(slide, _concise_caption(cap_text, max_chars=104), right_l, min(eff_content_bottom - cap_h, iy + ih + 0.04), right_w, cap_h, standalone_font, font_pt=MIN_CAPTION_PT, italic=True)
                 else:
                     arrangement = "no_body_full_figure"
                     top_in = (title_ph.top + title_ph.height) / emu + 0.18 if title_ph else 1.25
                     avail_h = max(1.8, eff_content_bottom - top_in)
                     _, iy, _, ih = _add_picture_fit_contain(slide, img_path, 0.6, top_in, slide_w_in - 1.2, max(1.4, avail_h - cap_h - 0.06))
                     if cap_text:
-                        _add_caption_or_source_box(slide, cap_text, 0.6, min(eff_content_bottom - cap_h, iy + ih + 0.04), slide_w_in - 1.2, cap_h, font_override, font_pt=MIN_CAPTION_PT, italic=True)
+                        _add_caption_or_source_box(slide, cap_text, 0.6, min(eff_content_bottom - cap_h, iy + ih + 0.04), slide_w_in - 1.2, cap_h, standalone_font, font_pt=MIN_CAPTION_PT, italic=True)
 
             # 4. Table + takeaway slide (supports run-level in-place table update on starting deck!)
             elif has_table:
                 arrangement = "template_table"
                 cap_text = _concise_caption(vis.get("caption") or vis.get("table_data", {}).get("unit_note") or "", max_chars=112)
-                cap_h = 0.44 if cap_text else 0.0
+                cap_h = 0.50 if cap_text else 0.0
 
                 if existing_table_shape is not None:
                     # Starting deck already has a table -> run-level cell update with >=14pt & real LibreOffice height estimate!
@@ -2835,7 +3464,7 @@ def build_pptx_deck(
                     el_w = existing_table_shape.width / emu
                     el_h = existing_table_shape.height / emu
                     updated_ok, n_cells, est_tbl_h = _update_existing_table_run_level(
-                        existing_table_shape, vis["table_data"], font_name=font_override, min_table_pt=min_body_pt
+                        existing_table_shape, vis["table_data"], font_name=standalone_font, min_table_pt=min_body_pt, strip_generic_font=strip_stray_generic
                     )
                     if updated_ok:
                         starting_deck_edits.append(
@@ -2858,7 +3487,7 @@ def build_pptx_deck(
                             for k_b in (3, 2, 1, 0):
                                 cand_b = bullets[:k_b]
                                 pt_try, ov_try, _, _ = _choose_fitting_body_font(
-                                    claim_text, cand_b, el_w, below_h, start_pt=14.5, min_pt=max(14.0, min_body_pt)
+                                    claim_text, cand_b, el_w, below_h, start_pt=14.5, min_pt=max(14.0, min_body_pt), para_gap_pt=3.5
                                 )
                                 if not ov_try:
                                     chosen_bullets = cand_b
@@ -2869,18 +3498,16 @@ def build_pptx_deck(
                                 used_font_pt = chosen_pt
                                 overflow_flag = False
                                 tb = slide.shapes.add_textbox(Inches(el_l), Inches(below_t), Inches(el_w), Inches(below_h))
-                                _populate_text_frame(tb.text_frame, claim_text, chosen_bullets, chosen_pt, font_override, use_native_bullets=False, para_gap_pt=3.5)
+                                tb_fg = pick_high_contrast_text_rgb(_get_background_rgb_behind(prs, slide, el_l, below_t, el_w, below_h), preferred_dark=(30, 38, 48))
+                                _populate_text_frame(tb.text_frame, claim_text, chosen_bullets, chosen_pt, standalone_font, claim_color_rgb=tb_fg, body_color_rgb=tb_fg, use_native_bullets=False, para_gap_pt=3.5)
                                 if len(chosen_bullets) < len(bullets):
-                                    extra_b = "\n".join(f"- {b}" for b in bullets[len(chosen_bullets):])
-                                    notes_text = f"{notes_text}\n\n[Additional Takeaway Points (moved to notes to prevent table overlap)]\n{extra_b}" if notes_text else extra_b
+                                    _append_backup_bullets_to_notes(bullets[len(chosen_bullets):])
                             else:
-                                # Not enough vertical space below expanded table -> keep notes clean, avoid collision
-                                extra_b = "\n".join([claim_text] + [f"- {b}" for b in bullets])
-                                notes_text = f"{notes_text}\n\n[Slide Takeaway (moved to notes to prevent table overlap)]\n{extra_b}" if notes_text else extra_b
+                                _append_backup_bullets_to_notes(([claim_text] if claim_text else []) + list(bullets))
                         if cap_text:
                             cap_t = max(below_t if below_h < 0.70 else eff_content_bottom - cap_h, el_t + max(el_h, est_tbl_h) + 0.08)
                             if cap_t + cap_h <= eff_content_bottom + 0.06:
-                                _add_caption_or_source_box(slide, cap_text, el_l, min(eff_content_bottom - cap_h, cap_t), el_w, cap_h, font_override, font_pt=MIN_CAPTION_PT, italic=True)
+                                _add_caption_or_source_box(slide, cap_text, el_l, min(eff_content_bottom - cap_h, cap_t), el_w, cap_h, standalone_font, font_pt=MIN_CAPTION_PT, italic=True)
                     else:
                         # Different row/col dimensions: remove old draft table cleanly and build fresh non-overlapping layout
                         old_name = existing_table_shape.name
@@ -2897,21 +3524,27 @@ def build_pptx_deck(
                         bl, bt, bw, orig_bh, _ = gmap[id(bph)]
                         total_h = min(orig_bh, max(2.4, eff_content_bottom - bt))
                         top_h, body_pt, ov1, kept_tb = _compute_tight_top_text_height(
-                            claim_text, bullets[:2], bw, min_h_in=0.60, max_h_in=total_h * 0.34, start_pt=15.0, for_table=True
+                            claim_text, bullets[:2], bw, min_h_in=0.54, max_h_in=total_h * 0.29, start_pt=14.5, for_table=True, keep_min_bullets=1
                         )
+                        if len(kept_tb) < len(bullets):
+                            _append_backup_bullets_to_notes(bullets[len(kept_tb):])
                         used_font_pt = body_pt
                         _set_shape_bounds(bph, bl, bt, bw, top_h)
-                        _populate_text_frame(bph.text_frame, claim_text, kept_tb, body_pt, font_override, use_native_bullets=is_obj_ph, para_gap_pt=4.0, preserve_run_style=is_updating_existing)
-                        tbl_top = bt + top_h + 0.16
-                        tbl_h = max(1.4, eff_content_bottom - tbl_top - cap_h - 0.10)
+                        _populate_text_frame(bph.text_frame, claim_text, kept_tb, body_pt, ph_font, use_native_bullets=is_obj_ph, para_gap_pt=2.5, preserve_run_style=is_updating_existing, strip_generic_font=strip_stray_generic)
+                        tbl_top = bt + top_h + 0.12
+                        tbl_h = max(1.8, eff_content_bottom - tbl_top - cap_h - 0.14)
                         ov2, _, actual_tbl_h, omitted_rows = _add_clean_table(
-                            slide, vis["table_data"], bl, tbl_top, bw, tbl_h, font_override, min_table_pt=min_body_pt
+                            slide, vis["table_data"], bl, tbl_top, bw, tbl_h, standalone_font, min_table_pt=min_body_pt,
+                            referenced_text=f"{claim_text} {' '.join(bullets)} {notes_text}",
                         )
                         _append_omitted_rows_to_notes(omitted_rows, vis["table_data"].get("headers") or [])
                         overflow_flag = ov1 or ov2
                         if cap_text:
-                            cap_top = min(eff_content_bottom - cap_h, tbl_top + actual_tbl_h + 0.06)
-                            _add_caption_or_source_box(slide, cap_text, bl, cap_top, bw, cap_h, font_override, font_pt=MIN_CAPTION_PT, italic=True)
+                            cap_top = tbl_top + actual_tbl_h + 0.08
+                            if cap_top + cap_h <= eff_content_bottom + 0.06:
+                                _add_caption_or_source_box(slide, cap_text, bl, cap_top, bw, cap_h, standalone_font, font_pt=MIN_CAPTION_PT, italic=True)
+                            elif cap_top + 0.34 <= safe_bottom_in - source_bar_h - 0.04:
+                                _add_caption_or_source_box(slide, _concise_caption(cap_text, max_chars=80), bl, cap_top, bw, 0.34, standalone_font, font_pt=MIN_CAPTION_PT, italic=True)
                     else:
                         # Dedicated Table Canvas layout (no body placeholder):
                         top_in = (title_ph.top + title_ph.height) / emu + 0.16 if title_ph else 1.20
@@ -2919,26 +3552,33 @@ def build_pptx_deck(
                         full_w = slide_w_in - 1.10
                         total_h = max(2.4, eff_content_bottom - top_in)
                         top_h, body_pt, ov1, kept_tb = _compute_tight_top_text_height(
-                            claim_text, bullets[:2], full_w, min_h_in=0.58, max_h_in=total_h * 0.32, start_pt=15.0, for_table=True
+                            claim_text, bullets[:2], full_w, min_h_in=0.52, max_h_in=total_h * 0.28, start_pt=14.5, for_table=True, keep_min_bullets=1
                         )
+                        if len(kept_tb) < len(bullets):
+                            _append_backup_bullets_to_notes(bullets[len(kept_tb):])
                         used_font_pt = body_pt
                         if claim_text or kept_tb:
                             tb = slide.shapes.add_textbox(Inches(full_l), Inches(top_in), Inches(full_w), Inches(top_h))
-                            _populate_text_frame(tb.text_frame, claim_text, kept_tb, body_pt, font_override, use_native_bullets=False, para_gap_pt=4.0)
-                            tbl_top = top_in + top_h + 0.16
+                            tb_fg = pick_high_contrast_text_rgb(_get_background_rgb_behind(prs, slide, full_l, top_in, full_w, top_h), preferred_dark=(30, 38, 48))
+                            _populate_text_frame(tb.text_frame, claim_text, kept_tb, body_pt, standalone_font, claim_color_rgb=tb_fg, body_color_rgb=tb_fg, use_native_bullets=False, para_gap_pt=2.5)
+                            tbl_top = top_in + top_h + 0.12
                         else:
                             tbl_top = top_in
-                        tbl_h = max(1.6, eff_content_bottom - tbl_top - cap_h - 0.10)
+                        tbl_h = max(1.8, eff_content_bottom - tbl_top - cap_h - 0.14)
                         ov2, _, actual_tbl_h, omitted_rows = _add_clean_table(
-                            slide, vis["table_data"], full_l, tbl_top, full_w, tbl_h, font_override, min_table_pt=min_body_pt
+                            slide, vis["table_data"], full_l, tbl_top, full_w, tbl_h, standalone_font, min_table_pt=min_body_pt,
+                            referenced_text=f"{claim_text} {' '.join(bullets)} {notes_text}",
                         )
                         _append_omitted_rows_to_notes(omitted_rows, vis["table_data"].get("headers") or [])
                         overflow_flag = ov1 or ov2
                         if cap_text:
-                            cap_top = min(eff_content_bottom - cap_h, tbl_top + actual_tbl_h + 0.06)
-                            _add_caption_or_source_box(slide, cap_text, full_l, cap_top, full_w, cap_h, font_override, font_pt=MIN_CAPTION_PT, italic=True)
+                            cap_top = tbl_top + actual_tbl_h + 0.08
+                            if cap_top + cap_h <= eff_content_bottom + 0.06:
+                                _add_caption_or_source_box(slide, cap_text, full_l, cap_top, full_w, cap_h, standalone_font, font_pt=MIN_CAPTION_PT, italic=True)
+                            elif cap_top + 0.34 <= safe_bottom_in - source_bar_h - 0.04:
+                                _add_caption_or_source_box(slide, _concise_caption(cap_text, max_chars=86), full_l, cap_top, full_w, 0.34, standalone_font, font_pt=MIN_CAPTION_PT, italic=True)
 
-            # 5. Two-column text slide
+            # 5. Two-column text slide (NEVER silently drop right_column_bullets, even on 1-body-placeholder 4:3 templates!)
             elif has_right_col and len(body_phs) >= 2:
                 arrangement = "template_two_column"
                 lph, rph = body_phs[0], body_phs[1]
@@ -2948,31 +3588,73 @@ def build_pptx_deck(
                 rh = min(orig_rh, max(1.6, eff_content_bottom - rt))
                 _set_shape_bounds(lph, ll, lt, lw, lh)
                 _set_shape_bounds(rph, rl, rt, rw, rh)
-                lpt, ov1, _, _ = _choose_fitting_body_font(claim_text, bullets, lw, lh, start_pt=17.0)
-                rpt, ov2, _, _ = _choose_fitting_body_font("", right_bullets, rw, rh, start_pt=lpt)
+                lpt, ov1, _, _ = _choose_fitting_body_font(claim_text, bullets, lw, lh, start_pt=17.0, min_pt=min_body_pt)
+                rpt, ov2, _, _ = _choose_fitting_body_font("", right_bullets, rw, rh, start_pt=lpt, min_pt=min_body_pt)
                 used_font_pt = min(lpt, rpt)
                 overflow_flag = ov1 or ov2
-                _populate_text_frame(lph.text_frame, claim_text, bullets, used_font_pt, font_override, use_native_bullets=(lph.placeholder_format.type == _PP_PH.OBJECT), para_gap_pt=8.5, preserve_run_style=is_updating_existing)
-                _populate_text_frame(rph.text_frame, "", right_bullets, used_font_pt, font_override, use_native_bullets=(rph.placeholder_format.type == _PP_PH.OBJECT), para_gap_pt=8.5, preserve_run_style=is_updating_existing)
+                _populate_text_frame(lph.text_frame, claim_text, bullets, used_font_pt, ph_font, use_native_bullets=(lph.placeholder_format.type == _PP_PH.OBJECT), para_gap_pt=8.0, preserve_run_style=is_updating_existing, strip_generic_font=strip_stray_generic)
+                _populate_text_frame(rph.text_frame, "", right_bullets, used_font_pt, ph_font, use_native_bullets=(rph.placeholder_format.type == _PP_PH.OBJECT), para_gap_pt=8.0, preserve_run_style=is_updating_existing, strip_generic_font=strip_stray_generic)
+                rendered_right_col_count = len(right_bullets)
                 if is_updating_existing:
                     starting_deck_edits.append(
                         {"slide_id": sl.get("slide_id"), "source_slide_index": src_idx, "action": "run_level_two_column_edit", "shapes": [lph.name, rph.name]}
                     )
 
+            elif has_right_col and len(body_phs) == 1:
+                # Dynamic side-by-side 2-column split on single-body-placeholder templates (zero silent bullet loss!)
+                arrangement = "single_body_dynamic_two_column"
+                bph = body_phs[0]
+                is_obj_ph = bph.placeholder_format.type == _PP_PH.OBJECT
+                bl, bt, bw, orig_bh, _ = gmap[id(bph)]
+                bh = min(orig_bh, max(1.8, eff_content_bottom - bt))
+                gap_x = 0.28
+                col_w = (bw - gap_x) / 2.0
+                _set_shape_bounds(bph, bl, bt, col_w, bh)
+                lpt, ov1, _, _ = _choose_fitting_body_font(claim_text, bullets, col_w, bh, start_pt=16.5, min_pt=min_body_pt, para_gap_pt=6.5)
+                rpt, ov2, _, _ = _choose_fitting_body_font("", right_bullets, col_w, bh, start_pt=lpt, min_pt=min_body_pt, para_gap_pt=6.5)
+                used_font_pt = min(lpt, rpt)
+                overflow_flag = ov1 or ov2
+                # Unify bullet prefix & indentation across left placeholder and right textbox
+                _populate_text_frame(bph.text_frame, claim_text, bullets, used_font_pt, ph_font, use_native_bullets=False, para_gap_pt=6.5, preserve_run_style=is_updating_existing, strip_generic_font=strip_stray_generic)
+                rtb = slide.shapes.add_textbox(Inches(bl + col_w + gap_x), Inches(bt), Inches(col_w), Inches(bh))
+                rtb_fg = pick_high_contrast_text_rgb(_get_background_rgb_behind(prs, slide, bl + col_w + gap_x, bt, col_w, bh), preferred_dark=(30, 38, 48))
+                _populate_text_frame(rtb.text_frame, "", right_bullets, used_font_pt, standalone_font, body_color_rgb=rtb_fg, use_native_bullets=False, para_gap_pt=6.5)
+                rendered_right_col_count = len(right_bullets)
+                for extra_pic in pic_phs:
+                    extra_pic._element.getparent().remove(extra_pic._element)
+
+            elif has_right_col:
+                arrangement = "standalone_two_column"
+                top_in = (title_ph.top + title_ph.height) / emu + 0.18 if title_ph else 1.25
+                avail_h = max(1.8, eff_content_bottom - top_in)
+                gap_x = 0.30
+                col_w = (slide_w_in - 1.2 - gap_x) / 2.0
+                lpt, ov1, _, _ = _choose_fitting_body_font(claim_text, bullets, col_w, avail_h, start_pt=16.5, min_pt=min_body_pt, para_gap_pt=6.5)
+                rpt, ov2, _, _ = _choose_fitting_body_font("", right_bullets, col_w, avail_h, start_pt=lpt, min_pt=min_body_pt, para_gap_pt=6.5)
+                used_font_pt = min(lpt, rpt)
+                overflow_flag = ov1 or ov2
+                ltb = slide.shapes.add_textbox(Inches(0.6), Inches(top_in), Inches(col_w), Inches(avail_h))
+                ltb_fg = pick_high_contrast_text_rgb(_get_background_rgb_behind(prs, slide, 0.6, top_in, col_w, avail_h), preferred_dark=(30, 38, 48))
+                _populate_text_frame(ltb.text_frame, claim_text, bullets, used_font_pt, standalone_font, claim_color_rgb=ltb_fg, body_color_rgb=ltb_fg, use_native_bullets=False, para_gap_pt=6.5)
+                rtb = slide.shapes.add_textbox(Inches(0.6 + col_w + gap_x), Inches(top_in), Inches(col_w), Inches(avail_h))
+                rtb_fg = pick_high_contrast_text_rgb(_get_background_rgb_behind(prs, slide, 0.6 + col_w + gap_x, top_in, col_w, avail_h), preferred_dark=(30, 38, 48))
+                _populate_text_frame(rtb.text_frame, "", right_bullets, used_font_pt, standalone_font, body_color_rgb=rtb_fg, use_native_bullets=False, para_gap_pt=6.5)
+                rendered_right_col_count = len(right_bullets)
+
             # 6. Standard title + body slide (anti-bottom-whitespace balanced sizing)
             else:
                 arrangement = "template_single_body_balanced"
                 start_pt = 19.0 if len(bullets) <= 3 else 17.5
-                gap_pt = 12.0 if len(bullets) <= 3 else 8.5
+                gap_pt = 11.0 if len(bullets) <= 3 else 8.0
                 if body_phs:
                     bph = body_phs[0]
                     is_obj_ph = bph.placeholder_format.type == _PP_PH.OBJECT
                     bl, bt, bw, orig_bh, _ = gmap[id(bph)]
                     bh = min(orig_bh, max(1.8, eff_content_bottom - bt))
                     _set_shape_bounds(bph, bl, bt, bw, bh)
-                    body_pt, overflow_flag, _, _ = _choose_fitting_body_font(claim_text, bullets, bw, bh, start_pt=start_pt)
+                    body_pt, overflow_flag, _, _ = _choose_fitting_body_font(claim_text, bullets, bw, bh, start_pt=start_pt, min_pt=min_body_pt, para_gap_pt=gap_pt)
                     used_font_pt = body_pt
-                    _populate_text_frame(bph.text_frame, claim_text, bullets, body_pt, font_override, use_native_bullets=is_obj_ph, para_gap_pt=gap_pt, preserve_run_style=is_updating_existing)
+                    _populate_text_frame(bph.text_frame, claim_text, bullets, body_pt, ph_font, use_native_bullets=is_obj_ph, para_gap_pt=gap_pt, preserve_run_style=is_updating_existing, strip_generic_font=strip_stray_generic)
                     if is_updating_existing:
                         starting_deck_edits.append(
                             {"slide_id": sl.get("slide_id"), "source_slide_index": src_idx, "action": "run_level_body_edit", "shape_name": bph.name}
@@ -2984,30 +3666,62 @@ def build_pptx_deck(
                 else:
                     top_in = (title_ph.top + title_ph.height) / emu + 0.18 if title_ph else 1.25
                     avail_h = max(1.8, eff_content_bottom - top_in)
-                    body_pt, overflow_flag, _, _ = _choose_fitting_body_font(claim_text, bullets, slide_w_in - 1.2, avail_h, start_pt=start_pt)
+                    body_pt, overflow_flag, _, _ = _choose_fitting_body_font(claim_text, bullets, slide_w_in - 1.2, avail_h, start_pt=start_pt, min_pt=min_body_pt, para_gap_pt=gap_pt)
                     used_font_pt = body_pt
                     tb = slide.shapes.add_textbox(Inches(0.6), Inches(top_in), Inches(slide_w_in - 1.2), Inches(avail_h))
-                    _populate_text_frame(tb.text_frame, claim_text, bullets, body_pt, font_override, use_native_bullets=False, para_gap_pt=gap_pt)
+                    tb_fg = pick_high_contrast_text_rgb(_get_background_rgb_behind(prs, slide, 0.6, top_in, slide_w_in - 1.2, avail_h), preferred_dark=(30, 38, 48))
+                    _populate_text_frame(tb.text_frame, claim_text, bullets, body_pt, standalone_font, claim_color_rgb=tb_fg, body_color_rgb=tb_fg, use_native_bullets=False, para_gap_pt=gap_pt)
 
             # Render optional P4 equations band cleanly inside reserved bottom band
+            cur_band_top = eff_content_bottom + 0.10
             if eq_band_h > 0 and role != "title":
                 eq_l = 0.55
                 eq_w = slide_w_in - 1.10
-                eq_res = _add_equations_band(slide, equations, eq_l, eff_content_bottom + 0.06, eq_w, eq_band_h, font_override)
+                eq_res = _add_equations_band(slide, equations, eq_l, cur_band_top, eq_w, eq_band_h, standalone_font, math_fallback_font=math_fallback_font)
+                rendered_equations_count = len(eq_res)
                 equations_log.append({"slide_id": sl.get("slide_id"), "equations": eq_res})
+                cur_band_top += eq_band_h + 0.08
 
-            # Place non-overlapping evidence provenance line ONLY if template didn't already populate a citation bar
+            # Render standalone metric_strip when template has no citation bar (EXPLICIT dark text color on light #EEF4FC fill -> >=10:1 contrast!)
+            if metric_display_text and metric_band_h > 0:
+                m_bg_rgb = (238, 244, 252)
+                m_fg_rgb = pick_high_contrast_text_rgb(m_bg_rgb, preferred_dark=(20, 42, 72))
+                m_card = slide.shapes.add_shape(1, Inches(0.55), Inches(cur_band_top), Inches(slide_w_in - 1.10), Inches(metric_band_h))
+                m_card.shadow.inherit = False
+                m_card.fill.solid()
+                m_card.fill.fore_color.rgb = RGBColor(*m_bg_rgb)
+                m_card.line.color.rgb = RGBColor(190, 206, 226)
+                m_card.line.width = Pt(0.75)
+                m_card.text_frame.margin_left = Inches(0.12)
+                m_card.text_frame.margin_right = Inches(0.12)
+                m_card.text_frame.margin_top = Inches(0.04)
+                m_card.text_frame.margin_bottom = Inches(0.04)
+                _populate_text_frame(
+                    m_card.text_frame,
+                    "",
+                    [metric_display_text],
+                    max(MIN_METRIC_STRIP_PT, min_body_pt),
+                    standalone_font,
+                    claim_color_rgb=m_fg_rgb,
+                    body_color_rgb=m_fg_rgb,
+                    use_native_bullets=False,
+                    para_gap_pt=1.0,
+                    strip_bullet_prefix_for_all=True,
+                )
+
+            # Place non-overlapping >=14pt evidence provenance line ONLY if template didn't already populate a citation bar
             if ev_footer and role != "title" and not used_citation_ph:
                 _add_caption_or_source_box(
                     slide,
-                    ev_footer[:155],
+                    ev_footer,
                     0.55,
                     safe_bottom_in - source_bar_h,
                     slide_w_in - 1.4,
                     source_bar_h,
-                    font_override,
+                    standalone_font,
                     font_pt=MIN_SOURCE_PT,
                     is_source_line=True,
+                    prs=prs,
                 )
 
         # Remove any leftover empty unused body/picture/table placeholders on this slide
@@ -3062,7 +3776,13 @@ def build_pptx_deck(
                 "image_aspect_ratio": img_ar if has_image else None,
                 "has_table": has_table,
                 "equations_count": len(equations),
+                "rendered_equations_count": rendered_equations_count,
+                "planned_bullets_count": planned_bullets_count,
+                "rendered_bullets_count": max(0, planned_bullets_count - evicted_bullets_count),
+                "right_column_rendered_count": rendered_right_col_count,
                 "has_notes": bool(notes_text),
+                "evicted_bullets_count": evicted_bullets_count,
+                "omitted_table_rows_count": omitted_table_rows_count,
             }
         )
         if overflow_flag:
@@ -3078,6 +3798,8 @@ def build_pptx_deck(
         for af in post_build_assertions["failures"]:
             warnings.append(f"POST_BUILD_ASSERTION: {af}")
 
+    _ACTIVE_FONT_CMAP_CONTEXT.clear()
+    _ACTIVE_FONT_CMAP_CONTEXT.update(_prev_cmap_ctx)
     output_pptx.parent.mkdir(parents=True, exist_ok=True)
     prs.save(str(output_pptx))
 
@@ -3095,7 +3817,7 @@ def build_pptx_deck(
         "slide_count": len(prs.slides),
         "slide_width_in": round(slide_w_in, 3),
         "slide_height_in": round(slide_h_in, 3),
-        "default_font": font_override or "(template theme)",
+        "default_font": font_mapping.get("minor_font") or safe_font or "(template theme)",
         "font_mapping": font_mapping,
         "min_font_pt_enforced": min_body_pt,
         "auto_splits": splits_log,
@@ -3105,6 +3827,107 @@ def build_pptx_deck(
         "slides": slide_logs,
         "final_slides_spec": slides_spec,
     }
+
+
+def run_build_in_process(
+    work_dir: Path,
+    output_dir: Path,
+    plan: Optional[Dict[str, Any]] = None,
+    case_profile: Optional[Dict[str, Any]] = None,
+    env_caps: Optional[Dict[str, Any]] = None,
+    ev_index: Optional[Dict[str, Any]] = None,
+    template_path: Optional[Path] = None,
+    starting_deck_path: Optional[Path] = None,
+    output_pptx: Optional[Path] = None,
+    auto_split: bool = False,
+) -> Dict[str, Any]:
+    """In-process entry point mirroring main() for fast zero-subprocess pipeline execution."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    if plan is None:
+        plan_path = work_dir / "slide_plan.json"
+        if not plan_path.is_file():
+            raise FileNotFoundError(f"slide_plan.json not found: {plan_path}")
+        plan = read_json(plan_path)
+
+    case_profile = case_profile if case_profile is not None else (read_json(work_dir / "case_profile.json") if (work_dir / "case_profile.json").is_file() else {})
+    env_caps = env_caps if env_caps is not None else (read_json(work_dir / "env_capabilities.json") if (work_dir / "env_capabilities.json").is_file() else {})
+    ev_index = ev_index if ev_index is not None else (read_json(work_dir / "evidence_index.json") if (work_dir / "evidence_index.json").is_file() else {})
+    valid_ref_ids = set(ev_index.get("valid_ref_ids") or [])
+    if ev_index.get("scanned_pages"):
+        valid_ref_ids = set()
+
+    if template_path is None and case_profile.get("primary_template_path"):
+        template_path = Path(case_profile["primary_template_path"])
+    if starting_deck_path is None and case_profile.get("starting_deck_path"):
+        starting_deck_path = Path(case_profile["starting_deck_path"])
+
+    max_slides = (plan.get("deck_meta") or {}).get("max_slides") or (case_profile.get("constraints") or {}).get("max_slides")
+
+    if output_pptx is None:
+        deck_name = "presentation.pptx"
+        for _, v in (case_profile.get("discovered_contract_fields") or {}).items():
+            if isinstance(v, str) and v.lower().endswith(".pptx"):
+                deck_name = Path(v).name
+                break
+        output_pptx = output_dir / deck_name
+
+    try:
+        import pptx
+        _ = pptx
+        has_pptx = True
+    except ImportError:
+        has_pptx = False
+
+    if not has_pptx:
+        md_path, html_path = _write_fallback_outline(plan, output_dir)
+        ev_json, ev_csv, req_cov = _export_evidence_maps(plan.get("slides") or [], output_dir, plan.get("deck_meta") or {}, case_profile=case_profile)
+        budget_info = emit_budget_heartbeat(work_dir, "step2_build_deck")
+        report = {
+            "built_at": utc_now_iso(),
+            "build_status": "fallback_outline",
+            "partial": True,
+            "reason": "python-pptx is not installed; generated Markdown and HTML outline instead of binary PPTX.",
+            "output_pptx": None,
+            "fallback_outline_md": str(md_path),
+            "fallback_outline_html": str(html_path),
+            "evidence_map_json": str(ev_json),
+            "evidence_map_csv": str(ev_csv),
+            "requirements_coverage": req_cov,
+            "slide_count": len(plan.get("slides") or []),
+            "warnings": ["python-pptx missing: could not build editable .pptx file."],
+            "budget": budget_info,
+        }
+        write_json(work_dir / "build_report.json", report)
+        return report
+
+    report = build_pptx_deck(
+        plan=plan,
+        output_pptx=output_pptx,
+        template_path=template_path,
+        starting_deck_path=starting_deck_path,
+        env_caps=env_caps,
+        max_slides=max_slides,
+        auto_split=auto_split,
+        valid_ref_ids=valid_ref_ids,
+        case_profile=case_profile,
+        ev_index=ev_index,
+    )
+    ev_json, ev_csv, req_cov = _export_evidence_maps(
+        report.pop("final_slides_spec"),
+        output_dir,
+        plan.get("deck_meta") or {},
+        case_profile=case_profile,
+        slide_logs=report.get("slides"),
+    )
+    report["evidence_map_json"] = str(ev_json)
+    report["evidence_map_csv"] = str(ev_csv)
+    report["requirements_coverage"] = req_cov
+    budget_info = emit_budget_heartbeat(work_dir, "step2_build_deck")
+    report["budget"] = budget_info
+    write_json(work_dir / "build_report.json", report)
+    return report
 
 
 def main() -> int:
@@ -3159,7 +3982,8 @@ def main() -> int:
 
     # Check python-pptx availability
     try:
-        import pptx  # noqa: F401
+        import pptx
+        _ = pptx
         has_pptx = True
     except ImportError:
         has_pptx = False
@@ -3197,10 +4021,17 @@ def main() -> int:
         auto_split=args.auto_split,
         valid_ref_ids=valid_ref_ids,
         case_profile=case_profile,
+        ev_index=ev_index,
     )
 
     # Export evidence map aligned with final built slides + requirements coverage checklist
-    ev_json, ev_csv, req_cov = _export_evidence_maps(report.pop("final_slides_spec"), output_dir, plan.get("deck_meta") or {}, case_profile=case_profile)
+    ev_json, ev_csv, req_cov = _export_evidence_maps(
+        report.pop("final_slides_spec"),
+        output_dir,
+        plan.get("deck_meta") or {},
+        case_profile=case_profile,
+        slide_logs=report.get("slides"),
+    )
     report["evidence_map_json"] = str(ev_json)
     report["evidence_map_csv"] = str(ev_csv)
     report["requirements_coverage"] = req_cov

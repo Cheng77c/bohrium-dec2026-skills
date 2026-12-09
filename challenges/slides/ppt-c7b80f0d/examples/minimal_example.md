@@ -1,6 +1,6 @@
 # Minimal Example (Illustrative Only)
 
-> **Notice**: All file paths, paper details, and JSON outputs below are **minimal illustrative examples** demonstrating the two-stage `pipeline.py` interface — NOT real evaluation logs or scores.
+> **Notice**: All file paths, paper details, and outputs below are **minimal illustrative examples** demonstrating the `run → edits.json → finalize` interface — NOT real evaluation logs or scores.
 
 ## 1. Example Input Layout
 
@@ -12,100 +12,75 @@
   seminar_template.pptx
 ```
 
-Example `/input/case.json`:
-```json
-{
-  "case_id": "example-ml-talk-01",
-  "paper": "sample_paper.pdf",
-  "template": "seminar_template.pptx",
-  "constraints": {
-    "max_slides": 6,
-    "duration_minutes": 8,
-    "audience": "ML Research Seminar",
-    "language": "en"
-  },
-  "output_contract": {
-    "editable_deck": "/app/output/presentation.pptx",
-    "rendered_pdf": "/app/output/presentation.pdf",
-    "slide_previews": "/app/output/previews/",
-    "slide_evidence_table": "/app/output/evidence_map.json",
-    "render_provenance": "/app/output/render_record.json"
-  }
-}
-```
-
-## 2. Two-Stage Command Flow
+## 2. Two-Command Flow (Shell Commands + Direct File Read/Write Only)
 
 ```bash
-# Stage 1: Probe env/case, extract PDF figures & verbatim quotes, write <=6KB digest.md + slide_plan.json skeleton + checkpoint result.json
-python3 scripts/pipeline.py pre --input-dir /input --work-dir /app/work --output-dir /app/output
+# Step 1: One-shot deterministic run (extract + auto-repair + build + render + validate + edit_brief.md <= 4 KB)
+python3 scripts/pipeline.py run --input-dir /input --work-dir /app/work --output-dir /app/output
 
-# (Agent reads /app/work/digest.md and fills /app/work/slide_plan.json with action titles, verbatim evidence & notes)
+# Step 2: Read ONLY /app/work/edit_brief.md (<= 4 KB, <= 6 prioritized edit items)
+# Step 3: Write small /app/work/edits-1.json (<= 3 KB; optionally split into edits-2.json <= 3 KB)
 
-# Stage 2: Atomically build PPTX, render PDF/100-DPI PNG/contact_sheet.png, validate, and assemble final result.json
-python3 scripts/pipeline.py post --work-dir /app/work --output-dir /app/output
+# Step 4: One-shot finalize (merges edits*.json in order + incremental render + final_check.md <= 1 KB)
+python3 scripts/pipeline.py finalize --work-dir /app/work --output-dir /app/output
+
+# Step 5: Read ONLY /app/work/final_check.md (<= 1 KB) -> STATUS: PASS -> Done
 ```
 
-## 3. Example `slide_plan.json` Entry (Illustrative)
+## 3. Example `work/edits.json` (Compact Patch with Exact Types)
 
 ```json
 {
-  "slide_id": "S03",
-  "role": "main_result",
-  "layout_hint": "text_and_figure",
-  "title": "Method X Cuts Latency by 2.4× While Preserving 92.4% Accuracy",
-  "claim": "Structured pruning matches full-model accuracy at less than half the inference latency.",
-  "bullets": [
-    "Benchmark A (Table 1, p. 5): 92.4% vs 92.1% prior baseline at 18.2 ms latency",
-    "Hardware setup: single GPU, batch size 1, FP16 precision (Sec. 4.1, p. 4)"
-  ],
-  "equations": [
-    {
-      "label": "Eq. 2, p. 3",
-      "latex": "\\mathcal{L} = \\mathcal{L}_{\\mathrm{task}} + \\lambda \\|\\mathbf{W}\\|_1",
-      "unicode_fallback": "L = L_task + λ ‖W‖₁"
-    }
-  ],
-  "visual": {
-    "kind": "figure",
-    "ref_id": "Fig. 2",
-    "image_path": "/app/work/extracted_figures/fig_2_p5.png",
-    "caption": "Fig. 2 (p. 5): Accuracy vs latency Pareto curve across pruning ratios.",
-    "is_schematic": false
+  "deck_meta": {
+    "subtitle": "Structured pruning matches full-model accuracy at 2.4× lower GPU latency",
+    "narrative_arc": ["Problem", "Pruning Method", "Empirical Trade-off", "Limitations"],
+    "global_uncertainty": []
   },
-  "evidence": [
+  "slides": [
     {
-      "type": "figure",
-      "ref_id": "Fig. 2",
-      "locator": "Sec. 4.2, Fig. 2 & Table 1, p. 5",
-      "page": 5,
-      "quote": "Method X attains 92.4% accuracy at 18.2 ms (2.4× speedup over baseline).",
-      "attribution": "this_paper"
+      "slide_id": "S03",
+      "title": "Method X Cuts Latency by 2.4× While Preserving 92.4% Accuracy",
+      "claim": "Structured pruning matches full-model accuracy at less than half the inference latency.",
+      "bullets": [
+        "Benchmark A (Table 1, p. 5): 92.4% vs 92.1% prior baseline at 18.2 ms latency.",
+        "Hardware setup: single GPU, batch size 1, FP16 precision (Sec. 4.1, p. 4)."
+      ],
+      "equations": [
+        {
+          "label": "Eq. 2, p. 3",
+          "latex": "\\mathcal{L} = \\inf_{W} \\mathcal{L}_{\\mathrm{task}}(W) + \\lambda \\|W\\|_1",
+          "unicode_fallback": "L = inf_W L_task(W) + λ ‖W‖₁"
+        }
+      ],
+      "visual_caption": "Fig. 2 (p. 5): Accuracy vs latency Pareto curve across pruning ratios.",
+      "evidence": [
+        {
+          "type": "figure",
+          "ref_id": "Fig. 2",
+          "locator": "Fig. 2, p. 5",
+          "page": 5,
+          "attribution": "this_paper"
+        }
+      ],
+      "notes": {
+        "transition": "Having derived the sparsity objective, let us inspect the accuracy-latency frontier.",
+        "emphasis": "Stress that speedup is measured end-to-end on real hardware rather than theoretical FLOPs.",
+        "qa_backup": "Baseline uses identical backbone and FP16 runtime; batch-16 scaling is reported in Appendix B.",
+        "timing_seconds": 80
+      }
     }
-  ],
-  "notes": {
-    "transition": "Having derived the sparsity objective, let us inspect the accuracy-latency frontier.",
-    "emphasis": "Stress that speedup is measured end-to-end on real hardware rather than theoretical FLOPs.",
-    "qa_backup": "Baseline uses identical backbone and FP16 runtime; batch-16 scaling is reported in Appendix B.",
-    "timing_seconds": 80
-  }
+  ]
 }
 ```
 
-## 4. Example `pipeline.py post` Output Summary (Illustrative)
+## 4. Example Compact `pipeline.py finalize` Output (<= 35 Lines)
 
-```json
-{
-  "stage": "post",
-  "status": "completed",
-  "validation_status": "pass",
-  "total_elapsed_s": 24.5,
-  "slide_count": 6,
-  "post_build_assertions_passed": true,
-  "hard_error_count": 0,
-  "warning_count": 0,
-  "contact_sheet_png": "/app/output/previews/contact_sheet.png",
-  "result_json": "/app/output/result.json",
-  "next_action": "INSPECT_CONTACT_SHEET_AND_FINISH (0 errors, 0 warnings)"
-}
+```text
+STAGE: finalize | STATUS: PASS | result.json=completed
+TIMING: finalize=21.4s | elapsed=74s/900s (remaining=826s)
+EDITS: applied=5 safety_repairs=0 | deck_meta.subtitle; S02(title,claim); S03(title,claim,bullets,notes)
+METRICS: slides=6 | hard_errors=0 | warnings=0 | sec_cov=1.0 | on_tbl=0.92 | ov=0 | cr_err=0 | trunc=0 | sub14=0 | tofu=0 | bws=0
+DELIVERABLES: /app/output/presentation.pptx | /app/output/result.json
+FINAL_CHECK: /app/work/final_check.md (448 bytes)
+NEXT_STEP: Read /app/work/final_check.md (PASS) and finish immediately — do NOT run any more commands.
 ```

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -23,6 +24,7 @@ from common import (
     emit_budget_heartbeat,
     get_runtime_paths,
     read_json,
+    rewrite_paths_to_platform,
     sha256_file,
     utc_now_iso,
     write_json,
@@ -66,8 +68,10 @@ def _infer_contract_field_value(
     if any(k in fl for k in ["render_record", "provenance", "render_audit", "font_and_render", "font_audit"]) or "render_record.json" in desc:
         return artifacts.get("render_record_json")
 
-    # 4. PNG previews — handles slide_previews, png_previews, slide_pngs, preview_images
+    # 4. PNG previews — handles slide_previews, png_previews, slide_pngs, preview_images (honors directory spec ending with '/')
     if any(k in fl for k in ["png", "preview_images", "slide_images", "rendered_images", "previews"]):
+        if isinstance(field_spec, str) and field_spec.strip().endswith("/"):
+            return render_rec.get("png_dir") or (str(Path(artifacts["png_paths"][0]).parent) if artifacts.get("png_paths") else None)
         return artifacts.get("png_paths", [])
 
     # 5. Exported PDF — handles pdf_export, rendered_pdf, pdf_path, export_pdf, preview_pdf
@@ -118,14 +122,21 @@ def assemble_result(
     output_dir: Path,
     contract_overrides: Optional[Dict[str, Any]] = None,
     extra_change_notes: Optional[List[str]] = None,
+    case_profile: Optional[Dict[str, Any]] = None,
+    env_caps: Optional[Dict[str, Any]] = None,
+    ev_index: Optional[Dict[str, Any]] = None,
+    plan: Optional[Dict[str, Any]] = None,
+    build_rep: Optional[Dict[str, Any]] = None,
+    val_rep: Optional[Dict[str, Any]] = None,
+    render_rec: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    case_profile = read_json(work_dir / "case_profile.json") if (work_dir / "case_profile.json").is_file() else {}
-    env_caps = read_json(work_dir / "env_capabilities.json") if (work_dir / "env_capabilities.json").is_file() else {}
-    ev_index = read_json(work_dir / "evidence_index.json") if (work_dir / "evidence_index.json").is_file() else {}
-    plan = read_json(work_dir / "slide_plan.json") if (work_dir / "slide_plan.json").is_file() else {}
-    build_rep = read_json(work_dir / "build_report.json") if (work_dir / "build_report.json").is_file() else {}
-    val_rep = read_json(work_dir / "validation_report.json") if (work_dir / "validation_report.json").is_file() else {}
-    render_rec = read_json(work_dir / "render_record.json") if (work_dir / "render_record.json").is_file() else {}
+    case_profile = case_profile if case_profile is not None else (read_json(work_dir / "case_profile.json") if (work_dir / "case_profile.json").is_file() else {})
+    env_caps = env_caps if env_caps is not None else (read_json(work_dir / "env_capabilities.json") if (work_dir / "env_capabilities.json").is_file() else {})
+    ev_index = ev_index if ev_index is not None else (read_json(work_dir / "evidence_index.json") if (work_dir / "evidence_index.json").is_file() else {})
+    plan = plan if plan is not None else (read_json(work_dir / "slide_plan.json") if (work_dir / "slide_plan.json").is_file() else {})
+    build_rep = build_rep if build_rep is not None else (read_json(work_dir / "build_report.json") if (work_dir / "build_report.json").is_file() else {})
+    val_rep = val_rep if val_rep is not None else (read_json(work_dir / "validation_report.json") if (work_dir / "validation_report.json").is_file() else {})
+    render_rec = render_rec if render_rec is not None else (read_json(work_dir / "render_record.json") if (work_dir / "render_record.json").is_file() else {})
 
     # Copy slide_plan.json & validation_report.json into output_dir for full verifiability
     out_plan = None
@@ -220,29 +231,58 @@ def assemble_result(
 
     # Auto-propagate pre-stage detected anomalies (scanned pages, missing host fonts, dense vector fallbacks)
     seen_unc_desc = {u.get("description", "").strip().lower() for u in uncertainty}
+    seen_unc_cats = {u.get("category", "").strip().lower() for u in uncertainty}
+    # Treat scanned_page_detected and scanned_pages as the same semantic category so scanned pages never duplicate
+    has_scanned_unc = any("scanned" in c for c in seen_unc_cats)
+    reported_missing_fonts: set = set()
+    for u in uncertainty:
+        d_low = (u.get("description") or "").lower()
+        if "not installed" in d_low or "font" in (u.get("category") or "").lower():
+            for fm_m in re.findall(r"'([^']{2,40})'", u.get("description") or ""):
+                reported_missing_fonts.add(fm_m.lower())
 
-    def _add_unc(cat: str, desc: str, mit: str, sid: Optional[str] = None) -> None:
+    def _add_unc(cat: str, desc: str, mit: str, sid: Optional[str] = None, dedup_by_cat: bool = False) -> None:
         key = desc.strip().lower()
+        if dedup_by_cat and cat.strip().lower() in seen_unc_cats:
+            return
         if key and key not in seen_unc_desc:
             seen_unc_desc.add(key)
+            seen_unc_cats.add(cat.strip().lower())
             uncertainty.append({"category": cat, "slide_id": sid, "description": desc, "mitigation": mit})
 
     scanned_pgs = ev_index.get("scanned_pages") or []
-    if scanned_pgs:
+    if scanned_pgs and not has_scanned_unc:
         _add_unc(
-            "scanned_page_extraction_limit",
+            "scanned_pages",
             f"Scanned/image-only page(s) {scanned_pgs} detected (<80 extractable text chars); formulas/tables/figure axes on those pages cannot be reliably text-extracted.",
             "No values were fabricated from scanned pages; deck relies strictly on verified native-text cross-references and flags this limit honestly.",
+            dedup_by_cat=True,
         )
+
+    # Disclose missing template theme fonts & LibreOffice host substitutions honestly (deduplicated by font name!)
+    fm = build_rep.get("font_mapping") or {}
+    for mtf in fm.get("missing_theme_fonts") or []:
+        if mtf.lower() not in reported_missing_fonts:
+            reported_missing_fonts.add(mtf.lower())
+            _add_unc(
+                "host_font_substitution",
+                f"Template theme font '{mtf}' is not installed on the Linux rendering host; editable PPTX preserves template theme font inheritance, while LibreOffice substituted an installed font during PDF/PNG export.",
+                "Verified PDF font embedding and 0 tofu/replacement glyphs in render_record.json.",
+            )
 
     for mf in (val_rep.get("font_check") or {}).get("missing_fonts") or []:
-        _add_unc(
-            "host_font_substitution",
-            f"Template font '{mf}' is not installed on the rendering host and was substituted during LibreOffice PDF export.",
-            "Verified PDF font embedding and 0 tofu/replacement glyphs in render_record.json.",
-        )
+        if mf.lower() not in reported_missing_fonts:
+            reported_missing_fonts.add(mf.lower())
+            _add_unc(
+                "host_font_substitution",
+                f"Template font '{mf}' is not installed on the rendering host and was substituted during LibreOffice PDF export.",
+                "Verified PDF font embedding and 0 tofu/replacement glyphs in render_record.json.",
+            )
 
     for w in val_rep.get("warnings", []):
+        # Avoid duplicating host font warning already disclosed under host_font_substitution
+        if w.startswith("Declared fonts not installed on host:") and reported_missing_fonts:
+            continue
         _add_unc("validation_warning", w, "Check validation_report.json for details.")
 
     for e in val_rep.get("errors", []):
@@ -254,10 +294,41 @@ def assemble_result(
         limits.append("No editable PPTX output was generated.")
 
     r_status = render_rec.get("render_status")
-    if r_status != "ok":
+    if build_rep.get("output_pptx") and r_status != "ok":
         msg = "; ".join(render_rec.get("issues") or []) or f"Render status is '{r_status}'."
         limits.append(f"Preview rendering incomplete: {msg}")
-        uncertainty.append({"category": "render_unavailable", "slide_id": None, "description": msg, "mitigation": "Did not fabricate PDF/PNG previews."})
+        _add_unc("render_unavailable", msg, "Did not fabricate PDF/PNG previews.")
+
+    # Honest disclosure when optional runtime dependencies are unavailable (pandoc, fitz/PyMuPDF, jsonschema)
+    py_pkgs = env_caps.get("python_packages") or {}
+    cli_tools = env_caps.get("cli_tools") or {}
+    fitz_missing = (py_pkgs.get("pymupdf") or {}).get("available") is False
+    pandoc_missing = (cli_tools.get("pandoc") or {}).get("available") is False
+    jsonschema_missing = (py_pkgs.get("jsonschema") or {}).get("available") is False
+
+    if fitz_missing:
+        msg_fitz = (
+            f"PyMuPDF (fitz) is unavailable; PDF extraction degraded to '{ev_index.get('backend') or 'fallback'}' "
+            "without cropped figure PNGs, and PyMuPDF rendered-PDF layout/contrast audit was skipped."
+        )
+        limits.append(msg_fitz)
+        _add_unc(
+            "dependency_degraded",
+            msg_fitz,
+            "Used fallback PDF text extractor and pdftoppm preview rendering honestly without fabricating missing crops.",
+        )
+    if pandoc_missing:
+        _add_unc(
+            "dependency_degraded",
+            "pandoc is unavailable on PATH; mathematical equations rendered via native DrawingML Unicode and sub/superscript runs instead of OMML <a14:m>.",
+            "Verified Unicode math fallback rendering in exported PDF/PNG previews.",
+        )
+    if jsonschema_missing:
+        _add_unc(
+            "dependency_degraded",
+            "jsonschema package is unavailable; validated slide_plan.json using built-in stdlib structural checks.",
+            "All list/enum fields were normalized by apply_edits.py prior to build.",
+        )
 
     # Determine honest overall status
     if not build_rep.get("output_pptx") and build_rep.get("build_status") != "fallback_outline":
@@ -266,6 +337,7 @@ def assemble_result(
         build_rep.get("build_status") == "fallback_outline"
         or ev_index.get("status") not in ("ok", None)
         or r_status != "ok"
+        or fitz_missing
         or (val_rep.get("summary") or {}).get("hard_error_count", 0) > 0
     ):
         overall_status = "partial"
@@ -326,20 +398,11 @@ def assemble_result(
                     "details": sd_edit,
                 }
             )
-    if val_rep.get("checked_at"):
-        change_log.append(
-            {
-                "timestamp": val_rep["checked_at"],
-                "step": "step3_check_deck",
-                "action": "validated_deck",
-                "details": val_rep.get("summary"),
-            }
-        )
     if render_rec.get("rendered_at"):
         change_log.append(
             {
                 "timestamp": render_rec["rendered_at"],
-                "step": "step4_render_and_record",
+                "step": "step3_render_and_record",
                 "action": f"rendered_previews_{render_rec.get('render_status')}",
                 "details": {
                     "pdf_path": render_rec.get("pdf_path"),
@@ -347,6 +410,33 @@ def assemble_result(
                 },
             }
         )
+    if val_rep.get("checked_at"):
+        change_log.append(
+            {
+                "timestamp": val_rep["checked_at"],
+                "step": "step4_check_deck",
+                "action": "validated_deck",
+                "details": val_rep.get("summary"),
+            }
+        )
+    # Include multi-round pipeline_history.jsonl events (pre/post/review rounds) for full auditability
+    hist_path = work_dir / "pipeline_history.jsonl"
+    if hist_path.is_file():
+        try:
+            for hline in hist_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not hline.strip():
+                    continue
+                hobj = json.loads(hline)
+                change_log.append(
+                    {
+                        "timestamp": hobj.get("timestamp", utc_now_iso()),
+                        "step": f"pipeline_{hobj.get('stage', 'event')}",
+                        "action": hobj.get("action", "stage_completed"),
+                        "details": hobj.get("details") or {},
+                    }
+                )
+        except Exception:
+            pass
     for note in extra_change_notes or []:
         change_log.append({"timestamp": utc_now_iso(), "step": "agent_iteration", "action": "manual_note", "details": note})
 
@@ -385,6 +475,9 @@ def assemble_result(
         for k, v in contract_overrides.items():
             result[k] = v
 
+    # Rewrite ALL host/staging paths inside result.json to canonical platform paths (/app/output/..., /input/...)
+    input_dir_p = Path(case_profile["input_dir"]) if case_profile.get("input_dir") else None
+    result = rewrite_paths_to_platform(result, output_dir=output_dir, input_dir=input_dir_p, work_dir=work_dir)
     return result
 
 

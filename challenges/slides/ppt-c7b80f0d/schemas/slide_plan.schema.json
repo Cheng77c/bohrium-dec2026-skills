@@ -25,7 +25,7 @@
         "narrative_arc": {
           "type": "array",
           "items": { "type": "string" },
-          "minLength": 1,
+          "minItems": 1,
           "description": "Ordered storyline stages (e.g. Problem -> Method -> Key Evidence -> Ablation -> Limitations & Takeaway)."
         },
         "global_uncertainty": {

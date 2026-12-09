@@ -2,29 +2,42 @@
 
 Read this file only when troubleshooting a failure, customizing figure crops, or reviewing detailed design/QA rules.
 
-## 1. Two-Stage Atomic Pipeline (`scripts/pipeline.py`)
+## 1. Two-Command Atomic Pipeline (`scripts/pipeline.py`)
 
-- `pre` runs `env_and_case.py` + `extract_paper.py`, builds `work/digest.md` (`<= 6 KB`), pre-fills `work/slide_plan.json` (if missing or `--force-skeleton`), and writes an honest checkpoint `output/result.json`.
-- `post` atomically runs:
-  1. `build_deck.py` — builds `output/presentation.pptx`, exports `evidence_map.json/csv`, reorders `prs.slides._sldIdLst` to match `slide_plan.json`, and runs post-build assertions (body area `>= 3.5 sq in`, bounds, zero draft leaks, zero `>1.0 sq in` overlaps, 1-to-1 slide order).
-  2. `render_and_record.py --dpi 100` — exports PDF once via headless `soffice` (`SAL_USE_VCLPLUGIN=svp`, isolated `HOME`, `--timeout 90`, lock cleanup), runs a **render-driven PyMuPDF PDF layout audit** (real text-block & LibreOffice-expanded table-region overlap detection, out-of-bounds, and sub-14pt span detection), renders 100-DPI PNGs into a temp dir with Pillow `.load()` integrity verification before atomic swap into `output/previews/`, builds 3-column `contact_sheet.png`, and runs `int16` pixel blank/border audit + `pdffonts`/`PyMuPDF` font/tofu audit.
-  3. `check_deck.py` — integrates the rendered PDF layout audit (escalating real rendered overlaps `>60 sq pt` & OOB to hard errors), verifies schema, evidence locators, figure/table refs, numeric+unit matching (including table cells), verbatim Unicode units, **raw ASCII math lint (`_`/`^`)**, **claim-reference consistency & main-table key-result coverage**, proper-noun grounding, slide order, `>= 14pt` readable font floor (including tables, captions, metric strips, equations), template font fidelity (no Arial/Calibri leaks), effective PPI, title alignment drift, and notes overlap (`<=0.55`).
-  4. `assemble_result.py` — atomically writes `output/result.json` mapping all custom `output_contract` keys, auto-propagating `pre`-stage anomalies (`scanned_pages`, missing host fonts) into `uncertainty`, and logging `"original_issue -> resolution"` starting-deck repairs in `change_log`.
+- **`run`** executes the complete deterministic Stage 1 in one command:
+  1. `env_and_case.py` — probes Python packages, CLI binaries, installed fonts, `case.json`/`task.md` constraints, templates (`.pptx`/`.potx`), and starting decks.
+  2. `extract_paper.py` — extracts page text, domain-agnostic section/subsection headings (`result_sections`), figure crops (200-DPI vector/raster + wide multi-panel splitting), bbox-aligned booktabs tables with span-level scientific exponent reconstruction, in-text mentions, limitation snippets, and numbered equations (preserving stacked operator subscripts), cached under `work/` for reuse in `finalize`.
+  3. Builds `work/digest.md`, generates a zero-placeholder `work/slide_plan.json` skeleton, runs deterministic `auto_repair_plan()`, and executes an in-process staging-directory build → single `soffice` PDF + `pdftoppm` PNG render → check → assemble commit into `output/`, writing per-stage durations to `work/timing.json`.
+  4. If hard/critical render errors remain (overlaps, low contrast, truncation, formula loss) and `elapsed < 150s`, runs at most 1 fast deterministic render-repair pass (no extra render when 0 errors).
+  5. Writes compact, self-contained `work/edit_brief.md` (`<= 4 KB`) with all slide summaries and at most 6 prioritized edit items with original text snippets.
+- **Small Editorial Patch (`work/edits-1.json`, `<= 3 KB` per file; optionally split into `edits-2.json`, …)**:
+  - The model patches ONLY the listed items/fields (use `append_bullets` to add a bullet without rewriting existing ones). Unmentioned fields (`visual`, `table_data`, `evidence`, `operation`) are preserved automatically.
+- **`finalize`** executes the complete Stage 2 in one command:
+  1. `apply_edits.py` discovers and merges `edits.json` and `edits-*.json` in filename order, warns in `final_check.md` if any file exceeds 6 KB (while still applying it), parses forgivingly, coerces list/scalar/enum fields safely, and runs `normalize_slide_plan()` + `auto_repair_plan()`.
+  2. Rebuilds PPTX in-process, reuses cached PDF/PNGs for unchanged slides (incremental `pdftoppm` on changed slides only; skips optional HD PNGs if `elapsed >= 600s`), runs `check_deck.py --strict`, and writes `/app/output/result.json` + `work/timing.json`.
+  3. Writes compact `work/final_check.md` (`<= 1 KB`) with `STATUS: PASS | NEEDS_FIX` and key metrics.
 
-## 2. Layout & Typography Rules
+## 2. Layout, Contrast, Typography & Formula QA Rules
 
-- **Placeholder Disambiguation**: `build_deck.py` matches `(idx, type)` against layout placeholders and checks area/position so `DATE`/`FOOTER`/`SLIDE_NUMBER` or narrow bottom strips (`Evidence Citation Bar`, `Metric Highlight Strip`) are NEVER used for main body bullets.
-- **Aspect-Ratio Routing**:
-  - Wide figures (`ar >= 1.65`) → full-width top-bottom layout (260-DPI crops fill the width cleanly at `>= 200 PPI`; keep bullets to 2 crisp items). Multi-panel wide figures (`ar >= 1.95`) also auto-generate `_left`/`_right` subpanels usable via `visual.subpanel: "left" | "right"`.
-  - Narrow/square figures (`ar < 1.65`) → dynamic left-right layout (figure gets 57–62% width).
-- **Title Uniformity & Dark Headers**: Content-slide title geometry/alignment is locked across the deck; newly created slides in `starting_deck_adapt` mode inherit existing content-slide title run color (e.g., white `#FFFFFF` on dark header bands).
-- **Equations & Inline Math**: `build_deck.py` converts inline `_`/`^` scripts into native DrawingML `<a:rPr baseline="-25000"/"30000"/>` sub/superscript runs across titles, bullets, tables, captions, and equation fallbacks (preserving subscript `-1` as subscript rather than superscript inverse `⁻¹`), and inserts non-breaking spaces in compound units. When `pandoc` is available, `equations[]` wraps native PowerPoint `<a14:m>` in `<mc:AlternateContent>` with a math-formatted `<mc:Fallback>` for LibreOffice.
-- **Readable Floors & Font Fidelity**: ALL readable text — body, tables, captions, metric/highlight strips, and equation cards — enforces `>= 14pt` (tables optimize column widths and move excess rows verbatim to speaker notes rather than shrinking `< 14pt`). ONLY the `Source:` provenance line uses `12pt`. New/updated shapes resolve explicitly to the template's installed font (zero `Arial`/`Calibri` leaks).
+- **WCAG Contrast Enforcement (`>= 4.5:1`)**:
+  - Every self-drawn shape, standalone `metric_strip` card, textbox, caption, and `Source:` bar explicitly computes contrasting foreground color against its actual fill/background RGB.
+  - Post-render `render_and_record.py` inspects rendered PDF span colors against z-order PDF fills (cross-checked with rendered PNG pixels) and `check_deck.py` treats any `< 4.5:1` span as a **hard error**.
+- **No Silent Truncation**:
+  - Complete-sentence trimming (`trim_complete_text`) never appends `…`/`...`, never splits inside parentheses/brackets, and never ends on dangling function words or cut abbreviations. Standalone `metric_strip` and captions expand vertically to 1–2 lines instead of silently chopping text.
+  - `check_deck.py` treats trailing ellipsis truncation, unbalanced brackets/parentheses, and dangling half-sentences as **hard errors**.
+- **Full Overlap Audit & Auto-Rearrangement**:
+  - `render_and_record.py` audits rendered PDF coordinates for **image-text**, **image-table**, **text-text**, and **table-caption/text** collisions (`> 1 pt` / `> 16 sq pt`), plus out-of-bounds text and `< 14 pt` elements.
+  - Any overlap is a **hard error** in `check_deck.py` and triggers automatic bullet/caption rearrangement in `auto_repair_plan()`.
+- **Formula Fidelity & Generic Cmap Glyph Fallback**:
+  - `build_deck.py` converts standard LaTeX math operators (`\inf`, `\sup`, `\min`, `\max`, `\lim`, `\sum`, `\prod`, `\int`, fractions, wrappers) without dropping terms, compiles native PowerPoint OMML `<a14:m>` when `pandoc` is available, and builds `<mc:Fallback>` using real TrueType/OpenType `cmap` inspection (zero hardcoded font special-cases) to route ONLY uncovered glyphs to the installed fallback font chain.
+  - `check_deck.py` compares rendered PPTX and PDF formula symbol tokens against the source equation, flagging dropped critical operators (`inf`/`sup`/`min`/`max`/`∑`/`∫`) or symbol loss as a **hard error**.
+- **Placeholder Disambiguation & Aspect-Ratio Routing**:
+  - Wide figures (`ar >= 1.65`) use top-bottom layout with LibreOffice-safe top-text height margins; narrow/square figures use dynamic left-right layout. `DATE`/`FOOTER`/`SLIDE_NUMBER` and narrow citation bars are never misused for main body bullets.
 
-## 3. Manual Crop Override & Individual Script Fallbacks
+## 3. Manual Crop Override & Missing-Dependency Degradation
 
-Only use individual scripts if `pipeline.py` reports a specific error:
-- **Crop adjustment**: `python3 scripts/extract_paper.py --work-dir /app/work --crop-override "fig:1=3:norm:50,80,950,520"` then re-run `pipeline.py post`.
-- **Encrypted / Scanned PDF**: Do NOT fabricate missing content; `pipeline.py pre` records `encrypted_pdf` / `scanned_page_detected` automatically into `result.json`.
-- **Missing `python-pptx`**: `build_deck.py` degrades honestly to `output/presentation_outline.md` + `presentation_preview.html` and sets `result.json -> status: "partial"`.
-- **Missing `soffice`**: `render_and_record.py` records `render_status: "unavailable"` honestly without fabricating previews.
+- **Crop adjustment**: `python3 scripts/extract_paper.py --work-dir /app/work --crop-override "fig:1=3:norm:50,80,950,520"` then re-run `pipeline.py finalize`.
+- **Missing `pandoc`**: Equations degrade cleanly to DrawingML Unicode + native sub/superscript runs; disclosed in `result.json -> uncertainty`.
+- **Missing `fitz` (PyMuPDF)**: Extraction falls back to `pdfplumber` → `pypdf` → `pdftotext`, PNG rasterization uses `pdftoppm`, and `result.json` honestly records `status: "partial"` with explicit degradation limits.
+- **Missing `jsonschema`**: `check_deck.py` uses built-in stdlib structural checks and discloses the fallback in `result.json -> uncertainty`.
+- **Missing `python-pptx` / `soffice`**: Degrades honestly to Markdown/HTML outline (`status: "partial"`) or `render_status: "unavailable"` without fabricating previews.

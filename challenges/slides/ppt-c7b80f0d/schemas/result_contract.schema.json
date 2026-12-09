@@ -31,7 +31,9 @@
         "evidence_map_csv": { "type": ["string", "null"] },
         "slide_plan_json": { "type": ["string", "null"] },
         "validation_report_json": { "type": ["string", "null"] },
-        "fallback_outline_path": { "type": ["string", "null"] }
+        "render_record_json": { "type": ["string", "null"] },
+        "fallback_outline_path": { "type": ["string", "null"] },
+        "fallback_outline_html": { "type": ["string", "null"] }
       }
     },
     "requirements_coverage": {
